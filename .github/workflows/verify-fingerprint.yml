@@ -1,0 +1,96 @@
+name: Validate fingerprint statistics
+on:
+  push:
+    branches: ['verify/fingerprint-7c80e2e']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 89d5fedec0c04a43b9f519f53d35e1f531b0f0ca
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          environments: py312
+      - name: Build with the upstream Pixi environment
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^)" = "7c80e2ec07861bb3a01f6f817391a5a80fd45cb5"
+          pixi run -e py312 build
+          pixi run -e py312 ruff
+      - name: Compare numerical results, CLI metrics and peak RSS
+        run: |
+          pixi run -e py312 python -u - <<'PY'
+          from pathlib import Path
+          import platform
+          import shutil
+          import statistics
+          import subprocess
+          import sys
+          import time
+          import numpy as np
+          import scipy
+          import deeptools.plotFingerprint as fp
+
+          print('ENV',platform.python_version(),np.__version__,scipy.__version__,fp.__file__)
+          src = 'pydeeptools/deeptools/plotFingerprint.py'
+          base = subprocess.check_output(['git','show','HEAD^:'+src], text=True)
+          Path('before_fp.py').write_text(base)
+          Path('after_fp.py').write_text(Path(src).read_text())
+          import before_fp
+          rng = np.random.default_rng(612)
+          for n in (7, 60, 500, 2001):
+              for r in range(6):
+                  x = rng.integers(0,80,n)
+                  y = rng.random(n)
+                  if r % 2:
+                      y[::3] = 0
+                  for a,b in [(x,x[::-1]),(y,x),(x,y)]:
+                      old, new = before_fp.getJSDcommon(a,b), fp.getJSDcommon(a,b)
+                      assert old == new, (n,r,old,new)
+          print('CONTROL 72 exact distance comparisons')
+          data=Path('pydeeptools/deeptools/test/test_data')
+          qa = Path('results.tab')
+          times = {'before':[], 'after':[]}
+          peaks = {'before':[], 'after':[]}
+          expected = None
+          for i in range(4):
+              for mode in (['before','after'] if i%2==0 else ['after','before']):
+                  cmd = ['/usr/bin/time','-f','%M','-o','rss',sys.executable,'-c',f'import {mode}_fp as fp; fp.main()', '-b',str(data/'test1.bam'),str(data/'test2.bam'),'-l','test1','test2','--outQualityMetrics',str(qa),'--JSDsample',str(data/'test1.bam')]
+                  start=time.perf_counter()
+                  subprocess.run(cmd,check=True)
+                  elapsed=time.perf_counter()-start
+                  if expected is None:
+                      expected = qa.read_bytes()
+                  assert expected == qa.read_bytes() and len(expected.splitlines())==3
+                  if i:
+                      times[mode].append(elapsed)
+                      peaks[mode].append(int(Path('rss').read_text())/1024)
+                  print('SAMPLE',mode,elapsed,Path('rss').read_text().strip())
+          a,b=map(statistics.median,times.values())
+          c,d=map(statistics.median,peaks.values())
+          print(f'RESULT CLI {a:.3f}s {b:.3f}s {a/b:.2f}x RSS {c:.1f} {d:.1f} MiB byte-identical')
+          gal=Path('galaxy/wrapper/test-data')
+          for name in ('0.bam','1.bam'):
+              shutil.copyfile(gal/'bowtie2 test1.bam',name)
+              import pysam
+              pysam.index(name)
+          fp.main(['-b','0.bam','1.bam','-l','bowtie2 test1.bam','bowtie2 test1.bam','--outQualityMetrics',str(qa),'--JSDsample','0.bam'])
+          ref=(gal/'plotFingerprint_quality_metrics.tabular').read_text().splitlines()
+          out=qa.read_text().splitlines()
+          print('GALAXY',out)
+          assert len(out)==len(ref)==3 and out[0]==ref[0]
+          for x,y in zip(ref[1:],out[1:]):
+              a,b=x.split('\t'),y.split('\t')
+              assert a[0]==b[0]
+              np.testing.assert_allclose(np.array(a[1:],float),np.array(b[1:],float),rtol=1e-12,atol=1e-14,equal_nan=True)
+          print('GALAXY quality metrics match')
+          PY
+      - name: Run Python suite
+        if: success() || failure()
+        run: pixi run -e py312 test -q --tb=short
