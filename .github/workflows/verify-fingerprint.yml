@@ -80,7 +80,11 @@ jobs:
               shutil.copyfile(gal/'bowtie2 test1.bam',name)
               import pysam
               pysam.index(name)
-          fp.main(['-b','0.bam','1.bam','-l','bowtie2 test1.bam','bowtie2 test1.bam','--outQualityMetrics',str(qa),'--JSDsample','0.bam'])
+          gal_args = ['--minMappingQuality','1','--binSize','500','--numberOfSamples','500000','-b','0.bam','1.bam','-l','bowtie2 test1.bam','bowtie2 test1.bam','--outQualityMetrics',str(qa),'--JSDsample','0.bam']
+          before_fp.main(gal_args)
+          old_gal = qa.read_bytes()
+          fp.main(gal_args)
+          assert old_gal == qa.read_bytes()
           ref=(gal/'plotFingerprint_quality_metrics.tabular').read_text().splitlines()
           out=qa.read_text().splitlines()
           print('GALAXY',out)
