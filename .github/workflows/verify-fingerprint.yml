@@ -1,0 +1,170 @@
+name: Validate fingerprint statistics
+on:
+  push:
+    branches: ['verify/fingerprint-d6f52af']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [py312, py313, py314]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c5a089ea83cea377ef4bd7ab2966b32a18781132
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          environments: ${{ matrix.env }}
+      - name: Build with the upstream Pixi environment
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "c5a089ea83cea377ef4bd7ab2966b32a18781132"
+          python scripts/check_version_sync.py
+          python scripts/check_galaxy_wrapper_args.py
+          test "$(git rev-parse HEAD^)" = "d6f52af08d0a370c0906045f3c0fce9c4e0e8681"
+          pixi run -e ${{ matrix.env }} build
+          pixi run -e ${{ matrix.env }} ruff
+      - name: Compare numerical results, CLI metrics and peak RSS
+        run: |
+          pixi run -e ${{ matrix.env }} python -u - <<'PY'
+          from pathlib import Path
+          import platform
+          import shutil
+          import statistics
+          import subprocess
+          import sys
+          import time
+          import numpy as np
+          import scipy
+          import deeptools.plotFingerprint as fp
+
+          print('ENV',platform.python_version(),np.__version__,scipy.__version__,fp.__file__)
+          src = 'pydeeptools/deeptools/plotFingerprint.py'
+          assert Path(fp.__file__).read_bytes() == Path(src).read_bytes()
+          base = subprocess.check_output(['git','show','HEAD^:'+src], text=True)
+          Path('before_fp.py').write_text(base)
+          Path('after_fp.py').write_text(Path(src).read_text())
+          import before_fp
+          rng = np.random.default_rng(612)
+          for n in (7, 60, 500, 2001):
+              for r in range(6):
+                  x = rng.integers(0,80,n)
+                  y = rng.random(n)
+                  if r % 2:
+                      y[::3] = 0
+                  for a,b in [(x,x[::-1]),(y,x),(x,y)]:
+                      old, new = before_fp.getJSDcommon(a,b), fp.getJSDcommon(a,b)
+                      assert old == new, (n,r,old,new)
+          print('CONTROL 72 exact distance comparisons')
+          from unittest.mock import patch
+          import contextlib
+          import io
+          count = 0
+          for n in [5, 101, 1025, 16385]:
+              for dtype in [np.int32, np.int64, np.float32, np.float64]:
+                  a = rng.integers(0, 1000, size=2*n).astype(dtype)
+                  if dtype in (np.float32, np.float64):
+                      a /= 997
+                  a[1::2] = 0
+                  q = a.copy()
+                  q[::3] = 0
+                  q[2] = 2
+                  a.setflags(write=False)
+                  q.setflags(write=False)
+                  sparse = np.zeros(n, dtype=dtype)
+                  sparse[n//2] = 1
+                  sparse[-1] = 3
+                  cases = [(a,q), (a[::2],q[::2][::-1]+1), (q[::-1],a[::-1]),
+                           (sparse,a[::2]), (sparse,sparse.copy()), (a[:n],q)]
+                  for left,right in cases:
+                      with np.errstate(all='ignore'):
+                          expected=before_fp.getJSDcommon(left,right)
+                          actual=fp.getJSDcommon(left,right)
+                      np.testing.assert_equal(actual,expected)
+                      count += 1
+          print('CONTROL', count, 'sparse, fractional, strided, read-only and unequal-length cases matched')
+          for shape in [(3,1),(1,3),(2,2),()]:
+              invalid = np.ones(shape)
+              reference = np.ones(3)
+              for module in (before_fp,fp):
+                  with patch.object(module.np,'arange',side_effect=AssertionError('allocated a range before rejecting the shape')):
+                      with np.testing.assert_raises(ValueError):
+                          module.getJSDcommon(invalid, reference)
+          print('CONTROL four invalid shapes rejected before constructing signal values')
+          for v in [np.zeros(128),np.r_[1.,np.zeros(127)]]:
+              with np.errstate(all='ignore'),contextlib.redirect_stderr(io.StringIO()):
+                  np.testing.assert_equal(fp.getJSDcommon(v,v), before_fp.getJSDcommon(v,v))
+          print('CONTROL zero histogram and zero signal behavior match')
+          from types import SimpleNamespace
+          for cap in (9, 31, 127, 513):
+              args = SimpleNamespace(bamfiles=['a','b'],JSDsample='b')
+              for module in (before_fp,fp):
+                  module.MAXLEN=cap
+              for mu in (0.1,3,20,200):
+                  matrix=rng.poisson(mu,(170,2)).astype(float)
+                  matrix[0]=[cap,cap+1]
+                  matrix[1]=[0.5,0]
+                  matrix[2]=[-1, 1]
+                  with np.errstate(all='ignore'),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                      for fun,params in [('getJSD',(args,0,matrix)), ('getSyntheticJSD',(matrix[:,0],))]:
+                          np.testing.assert_equal(getattr(before_fp,fun)(*params),getattr(fp,fun)(*params))
+          print("CONTROL 32 JSD and synthetic calls at reduced histogram limits matched")
+          import importlib
+          importlib.reload(before_fp)
+          importlib.reload(fp)
+          assert before_fp.MAXLEN == fp.MAXLEN == 10_000_000
+          if '${{ matrix.env }}' != 'py312':
+              sys.exit(0)
+          data=Path('pydeeptools/deeptools/test/test_data')
+          qa = Path('results.tab')
+          times = {'before':[], 'after':[]}
+          peaks = {'before':[], 'after':[]}
+          expected = None
+          for i in range(4):
+              for mode in (['before','after'] if i%2==0 else ['after','before']):
+                  cmd = ['/usr/bin/time','-f','%M','-o','rss',sys.executable,'-c',f'import {mode}_fp as fp; fp.main()', '-b',str(data/'test1.bam'),str(data/'test2.bam'),'-l','test1','test2','--outQualityMetrics',str(qa),'--JSDsample',str(data/'test1.bam')]
+                  qa.unlink(missing_ok=True)
+                  start=time.perf_counter()
+                  subprocess.run(cmd,check=True)
+                  elapsed=time.perf_counter()-start
+                  if expected is None:
+                      expected = qa.read_bytes()
+                  assert expected == qa.read_bytes() and len(expected.splitlines())==3
+                  if i:
+                      times[mode].append(elapsed)
+                      peaks[mode].append(int(Path('rss').read_text())/1024)
+                  print('SAMPLE',mode,elapsed,Path('rss').read_text().strip())
+          a,b=map(statistics.median,times.values())
+          c,d=map(statistics.median,peaks.values())
+          print(f'RESULT CLI {a:.3f}s {b:.3f}s {a/b:.2f}x RSS {c:.1f} {d:.1f} MiB byte-identical')
+          gal=Path('galaxy/wrapper/test-data')
+          for name in ('0.bam','1.bam'):
+              shutil.copyfile(gal/'bowtie2 test1.bam',name)
+              import pysam
+              pysam.index(name)
+          gal_args = ['--minMappingQuality','1','--binSize','500','--numberOfSamples','500000','-b','0.bam','1.bam','-l','bowtie2 test1.bam','bowtie2 test1.bam','--outQualityMetrics',str(qa),'--JSDsample','0.bam']
+          qa.unlink(missing_ok=True)
+          before_fp.main(gal_args)
+          old_gal = qa.read_bytes()
+          qa.unlink(missing_ok=True)
+          fp.main(gal_args)
+          assert old_gal == qa.read_bytes()
+          ref=(gal/'plotFingerprint_quality_metrics.tabular').read_text().splitlines()
+          out=qa.read_text().splitlines()
+          print('GALAXY',out)
+          assert len(out)==len(ref)==3 and out[0]==ref[0]
+          for x,y in zip(ref[1:],out[1:]):
+              a,b=x.split('\t'),y.split('\t')
+              assert a[0]==b[0]
+              np.testing.assert_allclose(np.array(a[1:],float),np.array(b[1:],float),rtol=1e-12,atol=1e-14,equal_nan=True)
+          print('GALAXY quality metrics match')
+          PY
+      - name: Run Python suite
+        if: success() || failure()
+        run: pixi run -e ${{ matrix.env }} test -q --tb=short
