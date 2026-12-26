@@ -84,6 +84,18 @@ def test_plotFingerprint_ggplot():
         cleanup(plotfile)
 
 
+def test_jsd_fractional_histogram():
+    # The first quartile carries no signal. These are the other three increments.
+    p = np.array([0.2, 0.4, 0.4])
+    q = np.array([0.25, 0.25, 0.5])
+    m = (p + q) / 2
+    expected = np.sqrt((np.sum(p * np.log2(p / m)) + np.sum(q * np.log2(q / m))) / 2)
+    distance = deeptools.plotFingerprint.getJSDcommon(
+        np.array([1, 1, 2]), np.array([0.25, 0.5, 0.25])
+    )
+    np.testing.assert_allclose(distance, expected, rtol=0, atol=1e-12)
+
+
 def test_plotFingerprint_quality_metrics_and_JSD():
     """
     Test --outQualityMetrics together with --JSDsample.
