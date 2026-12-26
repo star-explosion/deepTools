@@ -311,12 +311,11 @@ def getJSDcommon(chip, input):
     This is a continuation of getJSD to allow getSyntheticJSD to reuse code
     """
     def signalAndBinDist(x):
-        x = np.array(x)
-        (n,) = x.shape
-        signalValues = np.array(list(range(n)))
-        totalSignal = x * signalValues
+        x = np.asarray(x)
+        totalSignal = x * np.arange(x.size)
         normalizedTotalSignal = np.cumsum(totalSignal) / np.sum(totalSignal).astype("float")
-        binDist = np.cumsum(x).astype("float") / sum(x)
+        binDist = np.cumsum(x).astype("float")
+        binDist /= binDist[-1]
         interpolater = interpolate.interp1d(binDist, normalizedTotalSignal, kind='linear', bounds_error=False, fill_value=(0, 1))
         return (binDist, normalizedTotalSignal, interpolater)
 
