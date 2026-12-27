@@ -310,23 +310,20 @@ def getJSDcommon(chip, input):
     """
     This is a continuation of getJSD to allow getSyntheticJSD to reuse code
     """
-    def signalAndBinDist(x):
-        x = np.array(x)
+    def interpolateSignal(x):
+        x = np.asarray(x)
         (n,) = x.shape
-        signalValues = np.array(list(range(n)))
-        totalSignal = x * signalValues
+        totalSignal = x * np.arange(n)
         normalizedTotalSignal = np.cumsum(totalSignal) / np.sum(totalSignal).astype("float")
-        binDist = np.cumsum(x).astype("float") / sum(x)
-        interpolater = interpolate.interp1d(binDist, normalizedTotalSignal, kind='linear', bounds_error=False, fill_value=(0, 1))
-        return (binDist, normalizedTotalSignal, interpolater)
+        binDist = np.cumsum(x).astype("float", copy=False)
+        binDist /= binDist[-1:]
+        interpolater = interpolate.interp1d(binDist, normalizedTotalSignal, kind='linear',
+                                            bounds_error=False, fill_value=(0, 1), copy=False)
+        return interpolater(np.arange(0, 1.00001, 0.00001))
 
-    # Interpolate the signals to evenly spaced bins, which also removes 0-coverage bins
-    chipSignal = signalAndBinDist(chip)
-    inputSignal = signalAndBinDist(input)
-
-    # These are basically CDFs
-    inputSignalInterp = inputSignal[2](np.arange(0, 1.00001, 0.00001))
-    chipSignalInterp = chipSignal[2](np.arange(0, 1.00001, 0.00001))
+    # Interpolate one sample at a time so only its evenly spaced CDF is retained.
+    chipSignalInterp = interpolateSignal(chip)
+    inputSignalInterp = interpolateSignal(input)
 
     # If there are no low coverage bins then you can get nan as the first interpolated value.
     # That should instead be some small value
