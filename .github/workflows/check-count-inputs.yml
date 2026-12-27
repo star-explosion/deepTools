@@ -1,0 +1,63 @@
+name: Check histogram bounds for integer and floating count arrays
+on:
+  push:
+    branches: ['verify/fingerprint-count-types-e41e4b5']
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e41e4b5d672df852e1c02ebc107818b85eb35983
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify exact histogram counts, including the clipped final bin
+        run: |
+          set -eu
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = e41e4b5d672df852e1c02ebc107818b85eb35983
+          test "$(git rev-parse HEAD^)" = a5a977478514a9c9f55f380b0565cbccb63f6534
+          python -m pip install --only-binary=:all: numpy==2.0.0
+          python -u - <<'PY'
+          import numpy as np
+          from pathlib import Path
+          import warnings
+          s=Path('pydeeptools/deeptools/plotFingerprint.py').read_text()
+          f=s[s.index('def _coverageHistogram'):s.index('def getSyntheticJSD')]
+          def function(src):
+              ns={'np':np,'MAXLEN':10_000_000}
+              exec(src,ns)
+              return ns['_coverageHistogram']
+          current=function(f)
+          widened=function(f.replace('MAXLEN - 1','np.int64(MAXLEN - 1)'))
+          print('ENV',np.__version__)
+          errors=[]
+          def compare(func,v):
+              values,count=np.unique([min(int(x),9_999_999) if np.isfinite(x) else 9_999_999 for x in v if x>0],return_counts=True)
+              out=func(v)
+              assert len(out)==max(2,int(max(values,default=-1))+1)
+              np.testing.assert_array_equal(np.flatnonzero(out),values)
+              np.testing.assert_array_equal(out[np.flatnonzero(out)],count)
+          for dtype in (np.int8,np.uint8,np.int16,np.uint16,np.int32,np.uint32,np.int64,np.uint64,np.float16,np.float32,np.float64):
+              a=np.array([0,1,2,4,4],dtype=dtype)
+              if a.dtype.kind=='f':a=np.r_[a,np.array([.01,1.99,0,-1,np.inf,np.nan],dtype=dtype)]
+              elif a.itemsize>=4:a=np.r_[a,np.array([9_999_998,9_999_999,10_000_000,np.iinfo(dtype).max],dtype=dtype)]
+              a.setflags(write=False)
+              with warnings.catch_warnings():
+                  warnings.simplefilter('error')
+                  try: compare(current,a)
+                  except (ValueError,OverflowError,RuntimeWarning,AssertionError) as exc:
+                      print('OBSERVED',dtype.__name__,type(exc).__name__,str(exc)[:90])
+                      errors.append(dtype.__name__)
+                  compare(widened,a)
+                  compare(widened,a[::-2])
+                  compare(widened,a[:0])
+              print('RESULT',dtype.__name__,'wide bound correct')
+          print('CONTROL original failures',errors)
+          PY
