@@ -1,0 +1,77 @@
+name: Measure observed and synthetic distances separately using real plotFingerprint arguments
+on:
+  push:
+    branches: ['verify/fingerprint-jsd-stages-381c71f']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          environments: py312
+      - name: Verify versions and compile unchanged native code
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+          test "$(git rev-parse HEAD^)" = a5a977478514a9c9f55f380b0565cbccb63f6534
+          git fetch --no-tags origin refs/heads/verify/fingerprint-ordered-12a0f54
+          test "$(git rev-parse FETCH_HEAD^)" = a5f6073654ebd33743694099f316a891be5b3f11
+          git show FETCH_HEAD^:pydeeptools/deeptools/plotFingerprint.py > prior_jsd.py
+          git show HEAD^:pydeeptools/deeptools/plotFingerprint.py > upstream_jsd.py
+          pixi run -e py312 build
+      - name: Capture the real array passed to getJSD and check every measured distance
+        run: |
+          pixi run -e py312 python -u - <<'PY'
+          from pathlib import Path
+          from unittest.mock import patch
+          import itertools,platform,statistics,subprocess,time
+          import numpy as np, scipy, pysam
+          import deeptools.plotFingerprint as current
+          import upstream_jsd as upstream, prior_jsd as prior
+          print("ENV",platform.python_version(),np.__version__,scipy.__version__,pysam.__version__)
+          src=Path('pydeeptools/deeptools/plotFingerprint.py')
+          assert Path(current.__file__).resolve()==src.resolve()
+          assert src.read_bytes()==subprocess.check_output(['git','show','HEAD:'+str(src)])
+          assert upstream.MAXLEN==prior.MAXLEN==current.MAXLEN==10_000_000
+          files=['paired_chr2L.bam','alignmentSieve1.bam','alignmentSieve1.filtered.bam']
+          for f in files:
+              pysam.sort('-o',f,str(src.parent/'test/test_data'/f))
+              pysam.index(f)
+          with patch.object(current,'getJSD',wraps=current.getJSD) as call, patch.object(current,'getSyntheticJSD',wraps=current.getSyntheticJSD) as synth:
+              current.main(['-b',*files,'-l','all','kept','filtered','--JSDsample',files[0],
+                            '--numberOfSamples','50000','--binSize','500','-p','1','--outQualityMetrics','qc.tsv','--outRawCounts','raw.tsv'])
+              assert call.call_count==synth.call_count==3
+              args,idx,matrix=call.call_args_list[2].args
+              vec,=synth.call_args_list[2].args
+          assert idx==2 and args.JSDsample==files[0]
+          np.testing.assert_array_equal(matrix[:,2],vec)
+          assert np.array_equal(matrix,np.loadtxt('raw.tsv',skiprows=2))
+          print('CONTROL real matrix',matrix.shape,matrix.dtype,matrix.max(axis=0),[len(current._coverageHistogram(x))for x in matrix.T])
+          assert matrix.shape==(50025,3)
+          frozen=matrix.copy()
+          mods=(upstream,prior,current)
+          for fun,args in [('getJSD',(args,idx,matrix)),('getSyntheticJSD',(vec,))]:
+              samples=[[],[],[]]
+              results=[]
+              for order in [(0,1,2),*itertools.permutations(range(3))]:
+                  for k in order:
+                      func=getattr(mods[k],fun)
+                      then=time.perf_counter_ns()
+                      d=func(*args)
+                      elapsed=(time.perf_counter_ns()-then)/1e6
+                      assert np.isfinite(d)
+                      results.append(d)
+                      samples[k].append(elapsed)
+              assert len(set(results))==1
+              for ss in samples: print('SAMPLES',fun,[round(x,4)for x in ss[1:]])
+              print('RESULT',fun,'distance',results[0],'trials',len(results),'ms',*(round(statistics.median(x[1:]),4) for x in samples))
+          np.testing.assert_array_equal(frozen,matrix)
+          PY
