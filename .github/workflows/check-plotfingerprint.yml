@@ -1,5 +1,7 @@
-name: tests_planemo
-on: [push, pull_request, workflow_dispatch]
+name: Validate sequential plotFingerprint interpolation with Galaxy
+on:
+    push:
+        branches: ['verify/galaxy-lifetime-12a0f54']
 
 permissions:
     contents: read
@@ -19,32 +21,22 @@ jobs:
     planemo_test:
         name: Planemo test (${{ matrix.tool }})
         runs-on: ubuntu-latest
+        timeout-minutes: 24
         strategy:
-            fail-fast: false
             matrix:
-                tool:
-                    - alignmentSieve
-                    - bamCompare
-                    - bamCoverage
-                    - bamPEFragmentSize
-                    - bigwigCompare
-                    - bigwigAverage
-                    - computeMatrix
-                    - computeMatrixOperations
-                    - estimateReadFiltering
-                    - multiBamSummary
-                    - multiBigwigSummary
-                    - plotCorrelation
-                    - plotCoverage
-                    - plotEnrichment
-                    - plotFingerprint
-                    - plotHeatmap
-                    - plotPCA
-                    - plotProfiler
+                tool: [plotFingerprint]
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                 persist-credentials: false
+                ref: 12a0f540dcc6037b9d59f7e33b929e0d2f242645
+                fetch-depth: 2
+            - name: Verify code and base
+              run: |
+                  set -e
+                  git log -2 --format=%H
+                  test "$(git rev-parse HEAD)" = "12a0f540dcc6037b9d59f7e33b929e0d2f242645"
+                  test "$(git rev-parse HEAD^)" = "a5a977478514a9c9f55f380b0565cbccb63f6534"
             - uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
               with:
                   miniconda-version: "latest"
@@ -57,20 +49,19 @@ jobs:
                   conda install -c conda-forge -c bioconda samtools
             - name: pip install
               run: |
+                  set -e
                   pip install .[actions]
-            - name: fix test.bw symlink
-              run: |
-                  unlink galaxy/wrapper/test-data/test.bw
-                  cp pydeeptools/deeptools/test/test_heatmapper/test.bw galaxy/wrapper/test-data/test.bw
+                  python - <<'PY'
+                  import sys
+                  from pathlib import Path
+                  from deeptools import plotFingerprint
+                  import numpy, scipy
+                  print('INSTALLED',sys.version,numpy.__version__,scipy.__version__,plotFingerprint.__file__)
+                  assert Path(plotFingerprint.__file__).read_bytes() == Path("pydeeptools/deeptools/plotFingerprint.py").read_bytes()
+                  PY
             - name: planemo test
               run: |
                   planemo test --no_dependency_resolution \
                       --galaxy_branch ${{ env.GALAXY_BRANCH }} \
                       --install_galaxy \
                       galaxy/wrapper/${{ matrix.tool }}.xml
-            - name: upload test report
-              if: always()
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              with:
-                  name: "Tool test output ${{ matrix.tool }}"
-                  path: tool_test_output*
