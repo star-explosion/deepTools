@@ -1,0 +1,535 @@
+name: Check plotFingerprint histograms sized to observed coverage
+on:
+  push:
+    branches: ['verify/fingerprint-clipped-e41e4b5']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [py312, py313, py314]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          environments: ${{ matrix.env }}
+      - name: Build with the upstream Pixi environment
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd"
+          git fetch --no-tags origin refs/heads/verify/fingerprint-ordered-12a0f54
+          test "$(git rev-parse FETCH_HEAD^)" = "a5f6073654ebd33743694099f316a891be5b3f11"
+          git show FETCH_HEAD^:pydeeptools/deeptools/plotFingerprint.py > previous_fp.py
+          python scripts/check_version_sync.py
+          python scripts/check_galaxy_wrapper_args.py
+          test "$(git rev-parse HEAD^)" = "a5a977478514a9c9f55f380b0565cbccb63f6534"
+          pixi run -e ${{ matrix.env }} build
+          pixi run -e ${{ matrix.env }} ruff
+      - name: Compare numerical results, CLI metrics and peak RSS
+        run: |
+          pixi run -e ${{ matrix.env }} python -u - <<'PY'
+          from pathlib import Path
+          import platform
+          import shutil
+          import statistics
+          import subprocess
+          import sys
+          import time
+          import numpy as np
+          import scipy
+          import deeptools.plotFingerprint as fp
+
+          print('ENV',platform.python_version(),np.__version__,scipy.__version__,fp.__file__)
+          src = 'pydeeptools/deeptools/plotFingerprint.py'
+          assert Path(fp.__file__).read_bytes() == Path(src).read_bytes()
+          base = subprocess.check_output(['git','show','HEAD^:'+src], text=True)
+          Path('before_fp.py').write_text(base)
+          Path('after_fp.py').write_text(Path(src).read_text())
+          import before_fp
+          rng = np.random.default_rng(612)
+          for n in (7, 60, 500, 2001):
+              for r in range(6):
+                  x = rng.integers(0,80,n)
+                  y = rng.random(n)
+                  if r % 2:
+                      y[::3] = 0
+                  for a,b in [(x,x[::-1]),(y,x),(x,y)]:
+                      old, new = before_fp.getJSDcommon(a,b), fp.getJSDcommon(a,b)
+                      assert old == new, (n,r,old,new)
+          print('CONTROL 72 exact distance comparisons')
+          from unittest.mock import patch
+          import contextlib
+          import io
+          count = 0
+          for n in [5, 101, 1025, 16385]:
+              for dtype in [np.int32, np.int64, np.float32, np.float64]:
+                  a = rng.integers(0, 1000, size=2*n).astype(dtype)
+                  if dtype in (np.float32, np.float64):
+                      a /= 997
+                  a[1::2] = 0
+                  q = a.copy()
+                  q[::3] = 0
+                  q[2] = 2
+                  a.setflags(write=False)
+                  q.setflags(write=False)
+                  sparse = np.zeros(n, dtype=dtype)
+                  sparse[n//2] = 1
+                  sparse[-1] = 3
+                  cases = [(a,q), (a[::2],q[::2][::-1]+1), (q[::-1],a[::-1]),
+                           (sparse,a[::2]), (sparse,sparse.copy()), (a[:n],q)]
+                  for left,right in cases:
+                      with np.errstate(all='ignore'):
+                          expected=before_fp.getJSDcommon(left,right)
+                          actual=fp.getJSDcommon(left,right)
+                      np.testing.assert_equal(actual,expected)
+                      count += 1
+          print('CONTROL', count, 'sparse, fractional, strided, read-only and unequal-length cases matched')
+          count=0
+          for dtype in (np.int32,np.int64,np.float32,np.float64):
+              z=np.zeros(8192,dtype=dtype)
+              z[[0,1,8000,-1]]=[0,1,1,2**24]
+              h=np.ones_like(z)
+              h[::2]=0
+              h[-1]=2**25
+              for left,right in [(z,h),(h,z),(h,h),(z,z),(z[::-1],h),(h[::-1],z[::-1])]:
+                  with np.errstate(all='ignore'):
+                      np.testing.assert_equal(fp.getJSDcommon(left,right),before_fp.getJSDcommon(left,right))
+                  count+=1
+          print('CONTROL',count,'high-count and repeated bins matched')
+          for module in (before_fp,fp):
+              for data_pair in [(np.array([]),np.ones(3)),(np.ones(3),np.array([]))]:
+                  with np.errstate(all='ignore'),np.testing.assert_raises(ValueError):
+                      module.getJSDcommon(*data_pair)
+          print('CONTROL empty inputs rejected as before')
+          for shape in [(3,1),(1,3),(2,2),()]:
+              invalid = np.ones(shape)
+              reference = np.ones(3)
+              for module in (before_fp,fp):
+                  with patch.object(module.np,'arange',side_effect=AssertionError('allocated a range before rejecting the shape')):
+                      with np.testing.assert_raises(ValueError):
+                          module.getJSDcommon(invalid, reference)
+          print('CONTROL four invalid shapes rejected before constructing signal values')
+          for v in [np.zeros(128),np.r_[1.,np.zeros(127)]]:
+              with np.errstate(all='ignore'),contextlib.redirect_stderr(io.StringIO()):
+                  np.testing.assert_equal(fp.getJSDcommon(v,v), before_fp.getJSDcommon(v,v))
+          print('CONTROL zero histogram and zero signal behavior match')
+          from types import SimpleNamespace
+          for cap in (9, 31, 127, 513):
+              args = SimpleNamespace(bamfiles=['a','b'],JSDsample='b')
+              for module in (before_fp,fp):
+                  module.MAXLEN=cap
+              for mu in (0.1,3,20,200):
+                  matrix=rng.poisson(mu,(170,2)).astype(float)
+                  matrix[0]=[cap,cap+1]
+                  matrix[1]=[0.5,0]
+                  matrix[2]=[-1, 1]
+                  with np.errstate(all='ignore'),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                      for fun,params in [('getJSD',(args,0,matrix)), ('getSyntheticJSD',(matrix[:,0],))]:
+                          np.testing.assert_equal(getattr(before_fp,fun)(*params),getattr(fp,fun)(*params))
+          print("CONTROL 32 JSD and synthetic calls at reduced histogram limits matched")
+          cases=0
+          for cap in [9,64,1024]:
+              for module in (before_fp,fp):
+                  module.MAXLEN=cap
+              for ids in ([0,0,0,0],[0,.1,.99,0],[1,1,1,1],[0,0,1,2],[1,2.5,1,2],[1,2,cap-2,0],[1,cap-1,cap,cap+2],[np.nan,-1,1,2]):
+                  for ids2 in ([0,1,1,1],[0,0,0,0],[.5,0,2,1]):
+                      a=np.array([ids,ids2]).T
+                      a.setflags(write=False)
+                      for fun,params in [('getJSD',(args,0,a)),('getSyntheticJSD',(a[:,0],))]:
+                          results=[]
+                          for lib in (before_fp,fp):
+                              with np.errstate(all='ignore'),contextlib.redirect_stdout(io.StringIO()) as out,contextlib.redirect_stderr(io.StringIO()) as err:
+                                  dist=getattr(lib,fun)(*params)
+                                  results.append((dist,out.getvalue(),err.getvalue()))
+                          np.testing.assert_equal(results[0],results[1],err_msg=repr((fun,cap,ids,ids2)))
+                          cases+=1
+          print('CONTROL',cases,'short histograms and warnings matched')
+          for module in (before_fp,fp):
+              module.MAXLEN=10_000_000
+          for dtype in (np.int8,np.uint8,np.int16,np.uint16,np.int32,np.uint32,np.int64,np.uint64,np.float16,np.float32,np.float64):
+              a=np.array([0,1,2,4,4],dtype=dtype)
+              if a.dtype.kind=='f':
+                  a=np.r_[a,np.array([.01,1.99,0,-1,np.inf,np.nan],dtype=dtype)]
+              elif a.itemsize>=4:
+                  a=np.r_[a,np.array([9_999_998,9_999_999,10_000_000,np.iinfo(dtype).max],dtype=dtype)]
+              a.setflags(write=False)
+              for v in (a,a[::-2],a[:0]):
+                  values,count=np.unique([min(int(x),9_999_999) if np.isfinite(x) else 9_999_999 for x in v if x>0],return_counts=True)
+                  with np.errstate(all='raise'):
+                      out=fp._coverageHistogram(v)
+                  assert len(out)==max(2,int(max(values,default=-1))+1)
+                  nz=np.flatnonzero(out)
+                  np.testing.assert_array_equal(nz,values)
+                  np.testing.assert_array_equal(out[nz],count)
+          print('CONTROL 33 direct count array comparisons across 11 types')
+
+          import importlib
+          importlib.reload(before_fp)
+          importlib.reload(fp)
+          assert before_fp.MAXLEN == fp.MAXLEN == 10_000_000
+          if '${{ matrix.env }}' != 'py312':
+              sys.exit(0)
+          data=Path('pydeeptools/deeptools/test/test_data')
+          qa = Path('results.tab')
+          times = {'before':[], 'previous':[], 'after':[]}
+          peaks = {k:[] for k in times}
+          expected = None
+          for i in range(4):
+              for mode in list(times)[i%3:]+list(times)[:i%3]:
+                  cmd = ['/usr/bin/time','-f','%M','-o','rss',sys.executable,'-c',f'import {mode}_fp as fp; fp.main()', '-b',str(data/'test1.bam'),str(data/'test2.bam'),'-l','test1','test2','--outQualityMetrics',str(qa),'--JSDsample',str(data/'test1.bam')]
+                  qa.unlink(missing_ok=True)
+                  start=time.perf_counter()
+                  subprocess.run(cmd,check=True)
+                  elapsed=time.perf_counter()-start
+                  if expected is None:
+                      expected = qa.read_bytes()
+                  assert expected == qa.read_bytes() and len(expected.splitlines())==3
+                  if i:
+                      times[mode].append(elapsed)
+                      peaks[mode].append(int(Path('rss').read_text())/1024)
+                  print('SAMPLE',mode,elapsed,Path('rss').read_text().strip())
+          a,prev,b=map(statistics.median,times.values())
+          c,prev_rss,d=map(statistics.median,peaks.values())
+          print('RESULT previous CLI',prev,prev_rss,'MiB')
+          print(f'RESULT CLI {a:.3f}s {b:.3f}s {a/b:.2f}x RSS {c:.1f} {d:.1f} MiB byte-identical')
+          gal=Path('galaxy/wrapper/test-data')
+          for name in ('0.bam','1.bam'):
+              shutil.copyfile(gal/'bowtie2 test1.bam',name)
+              import pysam
+              pysam.index(name)
+          gal_args = ['--minMappingQuality','1','--binSize','500','--numberOfSamples','500000','-b','0.bam','1.bam','-l','bowtie2 test1.bam','bowtie2 test1.bam','--outQualityMetrics',str(qa),'--JSDsample','0.bam']
+          qa.unlink(missing_ok=True)
+          before_fp.main(gal_args)
+          old_gal = qa.read_bytes()
+          qa.unlink(missing_ok=True)
+          fp.main(gal_args)
+          assert old_gal == qa.read_bytes()
+          ref=(gal/'plotFingerprint_quality_metrics.tabular').read_text().splitlines()
+          out=qa.read_text().splitlines()
+          print('GALAXY',out)
+          assert len(out)==len(ref)==3 and out[0]==ref[0]
+          for x,y in zip(ref[1:],out[1:]):
+              a,b=x.split('\t'),y.split('\t')
+              assert a[0]==b[0]
+              np.testing.assert_allclose(np.array(a[1:],float),np.array(b[1:],float),rtol=1e-12,atol=1e-14,equal_nan=True)
+          print('GALAXY quality metrics match')
+          PY
+      - name: Run Python suite
+        if: success() || failure()
+        run: pixi run -e ${{ matrix.env }} test -q --tb=short
+  scaling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [py312]
+        samples: [1, 3, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          environments: ${{ matrix.env }}
+      - name: Build with the upstream Pixi environment
+        run: |
+          git log -2 --format=%H
+          git fetch --no-tags origin refs/heads/verify/fingerprint-ordered-12a0f54
+          test "$(git rev-parse FETCH_HEAD^)" = "a5f6073654ebd33743694099f316a891be5b3f11"
+          test "$(git rev-parse HEAD)" = "381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd"
+          python scripts/check_version_sync.py
+          python scripts/check_galaxy_wrapper_args.py
+          test "$(git rev-parse HEAD^)" = "a5a977478514a9c9f55f380b0565cbccb63f6534"
+          pixi run -e ${{ matrix.env }} build
+          pixi run -e ${{ matrix.env }} ruff
+
+      - name: Compare raw counts, QC and plot bytes for three related BAM fixtures
+        run: |
+          pixi run -e py312 python -u - <<'PY'
+          import csv
+          import os
+          import platform
+          import shutil
+          import statistics
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          import deeptools.plotFingerprint as fp
+          import numpy as np
+          import pysam
+          import scipy
+
+          print("ENV", platform.python_version(),np.__version__,scipy.__version__,pysam.__version__,fp.__file__)
+          src = Path('pydeeptools/deeptools/plotFingerprint.py')
+          assert Path(fp.__file__).resolve() == src.resolve()
+          assert fp.MAXLEN == 10_000_000
+          cli = shutil.which('plotFingerprint')
+          assert cli
+          print('ENV entry point',cli,Path(cli).read_text()[:260])
+          versions={'base':subprocess.check_output(['git','show','HEAD^:'+str(src)]),'previous':subprocess.check_output(['git','show','FETCH_HEAD^:'+str(src)]),'candidate':src.read_bytes()}
+          assert versions['candidate']==subprocess.check_output(['git','show','HEAD:'+str(src)]) and versions['candidate']!=versions['base']
+          data=src.parent/'test/test_data'
+          samples=['paired_chr2L','alignmentSieve1','alignmentSieve1.filtered']
+          files=[]
+          for name in samples:
+              bam=name+'.bam'
+              pysam.sort('-o',bam,str(data/bam))
+              pysam.index(bam)
+              with pysam.AlignmentFile(bam) as f:
+                  print("INPUT",name,f.mapped,f.unmapped,len(f.references),sum(f.lengths))
+                  assert f.mapped>0
+              files.append(bam)
+          n=${{ matrix.samples }}
+          if n==6:
+              for f in files[:]:
+                  dest='repeat-'+f
+                  shutil.copyfile(f,dest)
+                  shutil.copyfile(f+'.bai',dest+'.bai')
+                  files.append(dest)
+          files=files[:n]
+          labels=['all','kept','filtered','all-repeat','kept-repeat','filtered-repeat'][:n]
+          print('CONTROL samples',n,files,labels)
+          opts=['-b',*files,'-l',*labels,'--JSDsample',files[0],
+                '--numberOfSamples','50000','--binSize','500','-p','1']
+          os.environ.update(PYTHONDONTWRITEBYTECODE='1',MPLBACKEND='Agg',PYTHONPYCACHEPREFIX=str(Path.cwd()/'clean-cache'))
+          stats={key:[] for key in versions}
+          expected=None
+          for i in range(4):
+              for k in list(stats)[i%3:]+list(stats)[:i%3]:
+                  # Only swap the one Python source module on the disposable runner.
+                  src.write_bytes(versions[k])
+                  loaded=subprocess.check_output([sys.executable,'-c','from pathlib import Path; import deeptools.plotFingerprint as f,sys; assert f.MAXLEN==10_000_000; sys.stdout.buffer.write(Path(f.__file__).read_bytes())'])
+                  assert loaded==versions[k]
+                  out=Path(f'{k}-{i}')
+                  out.mkdir()
+                  raw,quality,png=(out/x for x in ['raw.tsv','quality.tsv','fingerprint.png'])
+                  cmd=['/usr/bin/time','-f','%M','-o',str(out/'rss'),cli,*opts,'--outRawCounts',str(raw),'--outQualityMetrics',str(quality),'--plotFile',str(png)]
+                  start=time.perf_counter()
+                  subprocess.run(cmd,check=True)
+                  sec=time.perf_counter()-start
+                  rss=int((out/'rss').read_text().strip())/1024
+                  payload=[path.read_bytes() for path in (raw,quality,png)]
+                  if expected is None:
+                      expected=payload
+                      rows=list(csv.DictReader(quality.open(),delimiter='\t'))
+                      assert len(rows)==n and [row['Sample'] for row in rows]==labels
+                      js=[float(row['JS Distance']) for row in rows]
+                      synth=[float(row['Synthetic JS Distance']) for row in rows]
+                      print('CONTROL JSD',js,'synthetic',synth)
+                      assert np.isnan(js[0]) and all(0<=x<=1 for x in js[1:]) and np.isfinite(synth).all()
+                      counts=np.loadtxt(raw,skiprows=2,dtype=np.int64,ndmin=2)
+                      print('CONTROL physical histogram lengths', [len(fp._coverageHistogram(col))for col in counts.T])
+                      print('CONTROL',counts.shape,'raw totals',counts.sum(axis=0),'bytes',list(map(len,expected)))
+                      assert counts.shape[0]>1 and counts.shape[1]==n and (counts.sum(axis=0)>0).all()
+                      assert payload[2].startswith(b'\x89PNG')
+                  for tag,x,y in zip(('raw','quality','png'),payload,expected,strict=True):
+                      assert x==y,(k,i,tag,len(x),len(y))
+                  print('SAMPLES',i,k,round(sec,4),round(rss,2),'all outputs identical')
+                  if i:
+                      stats[k].append((sec,rss))
+          src.write_bytes(versions['candidate'])
+          for key,v in stats.items():
+              a,b=map(statistics.median,zip(*v))
+              print('RESULT',n,key,'median seconds',round(a,4),'peak RSS MiB',round(b,2))
+          print('CONTROL all 12 writes matched byte for byte')
+          PY
+          git diff --exit-code HEAD -- pydeeptools/deeptools/plotFingerprint.py
+
+  cargo_test:
+      name: run cargo test
+      runs-on: ubuntu-latest
+      steps:
+          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            with:
+              persist-credentials: false
+              ref: 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+              fetch-depth: 2
+          - run: |
+              git log -2 --format=%H
+              test "$(git rev-parse HEAD)" = 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+              test "$(git rev-parse HEAD^)" = a5a977478514a9c9f55f380b0565cbccb63f6534
+          - run: rustup update stable && rustup default stable
+          - name: cargo build (core only)
+            run: cargo build --locked --verbose --no-default-features
+            env:
+                RUSTFLAGS: "-D warnings"
+          - name: cargo test (core only)
+            run: cargo test --locked --verbose --no-default-features
+            env:
+                RUSTFLAGS: "-D warnings"
+          - name: cargo build (python extension)
+            run: cargo build --locked --verbose
+          - name: cargo test (python extension)
+            run: cargo test --locked --verbose
+          - name: core crate has no pyo3 dependency
+            run: |
+              cargo tree -e normal,build --prefix none --no-default-features > tree.txt
+              ! grep -q '^pyo3' tree.txt
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Compare the JSD functions in isolation
+        run: |
+          test "$(git rev-parse HEAD)" = 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+          test "$(git rev-parse HEAD^)" = a5a977478514a9c9f55f380b0565cbccb63f6534
+          python -m pip install --only-binary=:all: numpy==2.0.0 scipy==1.13.0
+          python -u - <<'PY'
+          import ast,sys,platform,types,subprocess
+          import scipy,numpy as np
+          from scipy import interpolate
+          from scipy.stats import poisson
+          print('ENV',platform.python_version(),np.__version__,scipy.__version__)
+          def functions(ref):
+              src='pydeeptools/deeptools/plotFingerprint.py'
+              tree=ast.parse(subprocess.check_output(['git','show',ref+':'+src],text=True))
+              names={'getJSDcommon','getJSD','getSyntheticJSD'}
+              if ref=='HEAD':
+                  names.add('_coverageHistogram')
+              tree.body=[f for f in tree.body if isinstance(f,ast.FunctionDef) and f.name in names]
+              assert {f.name for f in tree.body}==names
+              module=types.ModuleType('fp')
+              module.__dict__.update(sys=sys,np=np,interpolate=interpolate,poisson=poisson)
+              exec(compile(tree,ref+':'+src,'exec'),module.__dict__)
+              return module
+          before_fp=functions('HEAD^')
+          fp=functions('HEAD')
+          rng = np.random.default_rng(612)
+          for n in (7, 60, 500, 2001):
+              for r in range(6):
+                  x = rng.integers(0,80,n)
+                  y = rng.random(n)
+                  if r % 2:
+                      y[::3] = 0
+                  for a,b in [(x,x[::-1]),(y,x),(x,y)]:
+                      old, new = before_fp.getJSDcommon(a,b), fp.getJSDcommon(a,b)
+                      assert old == new, (n,r,old,new)
+          print('CONTROL 72 exact distance comparisons')
+          from unittest.mock import patch
+          import contextlib
+          import io
+          count = 0
+          for n in [5, 101, 1025, 16385]:
+              for dtype in [np.int32, np.int64, np.float32, np.float64]:
+                  a = rng.integers(0, 1000, size=2*n).astype(dtype)
+                  if dtype in (np.float32, np.float64):
+                      a /= 997
+                  a[1::2] = 0
+                  q = a.copy()
+                  q[::3] = 0
+                  q[2] = 2
+                  a.setflags(write=False)
+                  q.setflags(write=False)
+                  sparse = np.zeros(n, dtype=dtype)
+                  sparse[n//2] = 1
+                  sparse[-1] = 3
+                  cases = [(a,q), (a[::2],q[::2][::-1]+1), (q[::-1],a[::-1]),
+                           (sparse,a[::2]), (sparse,sparse.copy()), (a[:n],q)]
+                  for left,right in cases:
+                      with np.errstate(all='ignore'):
+                          expected=before_fp.getJSDcommon(left,right)
+                          actual=fp.getJSDcommon(left,right)
+                      np.testing.assert_equal(actual,expected)
+                      count += 1
+          print('CONTROL', count, 'sparse, fractional, strided, read-only and unequal-length cases matched')
+          count=0
+          for dtype in (np.int32,np.int64,np.float32,np.float64):
+              z=np.zeros(8192,dtype=dtype)
+              z[[0,1,8000,-1]]=[0,1,1,2**24]
+              h=np.ones_like(z)
+              h[::2]=0
+              h[-1]=2**25
+              for left,right in [(z,h),(h,z),(h,h),(z,z),(z[::-1],h),(h[::-1],z[::-1])]:
+                  with np.errstate(all='ignore'):
+                      np.testing.assert_equal(fp.getJSDcommon(left,right),before_fp.getJSDcommon(left,right))
+                  count+=1
+          print('CONTROL',count,'high-count and repeated bins matched')
+          for module in (before_fp,fp):
+              for data_pair in [(np.array([]),np.ones(3)),(np.ones(3),np.array([]))]:
+                  with np.errstate(all='ignore'),np.testing.assert_raises(ValueError):
+                      module.getJSDcommon(*data_pair)
+          print('CONTROL empty inputs rejected as before')
+          for shape in [(3,1),(1,3),(2,2),()]:
+              invalid = np.ones(shape)
+              reference = np.ones(3)
+              for module in (before_fp,fp):
+                  with patch.object(module.np,'arange',side_effect=AssertionError('allocated a range before rejecting the shape')):
+                      with np.testing.assert_raises(ValueError):
+                          module.getJSDcommon(invalid, reference)
+          print('CONTROL four invalid shapes rejected before constructing signal values')
+          for v in [np.zeros(128),np.r_[1.,np.zeros(127)]]:
+              with np.errstate(all='ignore'),contextlib.redirect_stderr(io.StringIO()):
+                  np.testing.assert_equal(fp.getJSDcommon(v,v), before_fp.getJSDcommon(v,v))
+          print('CONTROL zero histogram and zero signal behavior match')
+          from types import SimpleNamespace
+          for cap in (9, 31, 127, 513):
+              args = SimpleNamespace(bamfiles=['a','b'],JSDsample='b')
+              for module in (before_fp,fp):
+                  module.MAXLEN=cap
+              for mu in (0.1,3,20,200):
+                  matrix=rng.poisson(mu,(170,2)).astype(float)
+                  matrix[0]=[cap,cap+1]
+                  matrix[1]=[0.5,0]
+                  matrix[2]=[-1, 1]
+                  with np.errstate(all='ignore'),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                      for fun,params in [('getJSD',(args,0,matrix)), ('getSyntheticJSD',(matrix[:,0],))]:
+                          np.testing.assert_equal(getattr(before_fp,fun)(*params),getattr(fp,fun)(*params))
+          print("CONTROL 32 JSD and synthetic calls at reduced histogram limits matched")
+          cases=0
+          for cap in [9,64,1024]:
+              for module in (before_fp,fp):
+                  module.MAXLEN=cap
+              for ids in ([0,0,0,0],[0,.1,.99,0],[1,1,1,1],[0,0,1,2],[1,2.5,1,2],[1,2,cap-2,0],[1,cap-1,cap,cap+2],[np.nan,-1,1,2]):
+                  for ids2 in ([0,1,1,1],[0,0,0,0],[.5,0,2,1]):
+                      a=np.array([ids,ids2]).T
+                      a.setflags(write=False)
+                      for fun,params in [('getJSD',(args,0,a)),('getSyntheticJSD',(a[:,0],))]:
+                          results=[]
+                          for lib in (before_fp,fp):
+                              with np.errstate(all='ignore'),contextlib.redirect_stdout(io.StringIO()) as out,contextlib.redirect_stderr(io.StringIO()) as err:
+                                  dist=getattr(lib,fun)(*params)
+                                  results.append((dist,out.getvalue(),err.getvalue()))
+                          np.testing.assert_equal(results[0],results[1],err_msg=repr((fun,cap,ids,ids2)))
+                          cases+=1
+          print('CONTROL',cases,'short histograms and warnings matched')
+          for module in (before_fp,fp):
+              module.MAXLEN=10_000_000
+          for dtype in (np.int8,np.uint8,np.int16,np.uint16,np.int32,np.uint32,np.int64,np.uint64,np.float16,np.float32,np.float64):
+              a=np.array([0,1,2,4,4],dtype=dtype)
+              if a.dtype.kind=='f':
+                  a=np.r_[a,np.array([.01,1.99,0,-1,np.inf,np.nan],dtype=dtype)]
+              elif a.itemsize>=4:
+                  a=np.r_[a,np.array([9_999_998,9_999_999,10_000_000,np.iinfo(dtype).max],dtype=dtype)]
+              a.setflags(write=False)
+              for v in (a,a[::-2],a[:0]):
+                  values,count=np.unique([min(int(x),9_999_999) if np.isfinite(x) else 9_999_999 for x in v if x>0],return_counts=True)
+                  with np.errstate(all='raise'):
+                      out=fp._coverageHistogram(v)
+                  assert len(out)==max(2,int(max(values,default=-1))+1)
+                  nz=np.flatnonzero(out)
+                  np.testing.assert_array_equal(nz,values)
+                  np.testing.assert_array_equal(out[nz],count)
+          print('CONTROL 33 direct count array comparisons across 11 types')
+
+          PY
