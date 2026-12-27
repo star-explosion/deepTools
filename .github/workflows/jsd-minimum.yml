@@ -1,0 +1,124 @@
+name: Check JSD functions with minimum NumPy and SciPy
+on:
+  push:
+    branches: ['verify/jsd-minimum-12a0f54']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 12a0f540dcc6037b9d59f7e33b929e0d2f242645
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Compare the JSD functions in isolation
+        run: |
+          test "$(git rev-parse HEAD)" = 12a0f540dcc6037b9d59f7e33b929e0d2f242645
+          test "$(git rev-parse HEAD^)" = a5a977478514a9c9f55f380b0565cbccb63f6534
+          python -m pip install --only-binary=:all: numpy==2.0.0 scipy==1.13.0
+          python -u - <<'PY'
+          import ast,sys,platform,types,subprocess
+          import scipy,numpy as np
+          from scipy import interpolate
+          from scipy.stats import poisson
+          print('ENV',platform.python_version(),np.__version__,scipy.__version__)
+          def functions(ref):
+              src='pydeeptools/deeptools/plotFingerprint.py'
+              tree=ast.parse(subprocess.check_output(['git','show',ref+':'+src],text=True))
+              names={'getJSDcommon','getJSD','getSyntheticJSD'}
+              tree.body=[f for f in tree.body if isinstance(f,ast.FunctionDef) and f.name in names]
+              assert {f.name for f in tree.body}==names
+              module=types.ModuleType('fp')
+              module.__dict__.update(sys=sys,np=np,interpolate=interpolate,poisson=poisson)
+              exec(compile(tree,ref+':'+src,'exec'),module.__dict__)
+              return module
+          before_fp=functions('HEAD^')
+          fp=functions('HEAD')
+          rng = np.random.default_rng(612)
+          for n in (7, 60, 500, 2001):
+              for r in range(6):
+                  x = rng.integers(0,80,n)
+                  y = rng.random(n)
+                  if r % 2:
+                      y[::3] = 0
+                  for a,b in [(x,x[::-1]),(y,x),(x,y)]:
+                      old, new = before_fp.getJSDcommon(a,b), fp.getJSDcommon(a,b)
+                      assert old == new, (n,r,old,new)
+          print('CONTROL 72 exact distance comparisons')
+          from unittest.mock import patch
+          import contextlib
+          import io
+          count = 0
+          for n in [5, 101, 1025, 16385]:
+              for dtype in [np.int32, np.int64, np.float32, np.float64]:
+                  a = rng.integers(0, 1000, size=2*n).astype(dtype)
+                  if dtype in (np.float32, np.float64):
+                      a /= 997
+                  a[1::2] = 0
+                  q = a.copy()
+                  q[::3] = 0
+                  q[2] = 2
+                  a.setflags(write=False)
+                  q.setflags(write=False)
+                  sparse = np.zeros(n, dtype=dtype)
+                  sparse[n//2] = 1
+                  sparse[-1] = 3
+                  cases = [(a,q), (a[::2],q[::2][::-1]+1), (q[::-1],a[::-1]),
+                           (sparse,a[::2]), (sparse,sparse.copy()), (a[:n],q)]
+                  for left,right in cases:
+                      with np.errstate(all='ignore'):
+                          expected=before_fp.getJSDcommon(left,right)
+                          actual=fp.getJSDcommon(left,right)
+                      np.testing.assert_equal(actual,expected)
+                      count += 1
+          print('CONTROL', count, 'sparse, fractional, strided, read-only and unequal-length cases matched')
+          count=0
+          for dtype in (np.int32,np.int64,np.float32,np.float64):
+              z=np.zeros(8192,dtype=dtype)
+              z[[0,1,8000,-1]]=[0,1,1,2**24]
+              h=np.ones_like(z)
+              h[::2]=0
+              h[-1]=2**25
+              for left,right in [(z,h),(h,z),(h,h),(z,z),(z[::-1],h),(h[::-1],z[::-1])]:
+                  with np.errstate(all='ignore'):
+                      np.testing.assert_equal(fp.getJSDcommon(left,right),before_fp.getJSDcommon(left,right))
+                  count+=1
+          print('CONTROL',count,'high-count and repeated bins matched')
+          for module in (before_fp,fp):
+              for data_pair in [(np.array([]),np.ones(3)),(np.ones(3),np.array([]))]:
+                  with np.errstate(all='ignore'),np.testing.assert_raises(ValueError):
+                      module.getJSDcommon(*data_pair)
+          print('CONTROL empty inputs rejected as before')
+          for shape in [(3,1),(1,3),(2,2),()]:
+              invalid = np.ones(shape)
+              reference = np.ones(3)
+              for module in (before_fp,fp):
+                  with patch.object(module.np,'arange',side_effect=AssertionError('allocated a range before rejecting the shape')):
+                      with np.testing.assert_raises(ValueError):
+                          module.getJSDcommon(invalid, reference)
+          print('CONTROL four invalid shapes rejected before constructing signal values')
+          for v in [np.zeros(128),np.r_[1.,np.zeros(127)]]:
+              with np.errstate(all='ignore'),contextlib.redirect_stderr(io.StringIO()):
+                  np.testing.assert_equal(fp.getJSDcommon(v,v), before_fp.getJSDcommon(v,v))
+          print('CONTROL zero histogram and zero signal behavior match')
+          from types import SimpleNamespace
+          for cap in (9, 31, 127, 513):
+              args = SimpleNamespace(bamfiles=['a','b'],JSDsample='b')
+              for module in (before_fp,fp):
+                  module.MAXLEN=cap
+              for mu in (0.1,3,20,200):
+                  matrix=rng.poisson(mu,(170,2)).astype(float)
+                  matrix[0]=[cap,cap+1]
+                  matrix[1]=[0.5,0]
+                  matrix[2]=[-1, 1]
+                  with np.errstate(all='ignore'),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                      for fun,params in [('getJSD',(args,0,matrix)), ('getSyntheticJSD',(matrix[:,0],))]:
+                          np.testing.assert_equal(getattr(before_fp,fun)(*params),getattr(fp,fun)(*params))
+          print("CONTROL 32 JSD and synthetic calls at reduced histogram limits matched")
+          PY
