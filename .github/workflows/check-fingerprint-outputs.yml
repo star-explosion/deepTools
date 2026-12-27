@@ -1,0 +1,144 @@
+name: Compare all three plotFingerprint outputs and run Rust tests
+on:
+  push:
+    branches: ['verify/fingerprint-outputs-12a0f54']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [py312]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 12a0f540dcc6037b9d59f7e33b929e0d2f242645
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          environments: ${{ matrix.env }}
+      - name: Build with the upstream Pixi environment
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = "12a0f540dcc6037b9d59f7e33b929e0d2f242645"
+          python scripts/check_version_sync.py
+          python scripts/check_galaxy_wrapper_args.py
+          test "$(git rev-parse HEAD^)" = "a5a977478514a9c9f55f380b0565cbccb63f6534"
+          pixi run -e ${{ matrix.env }} build
+          pixi run -e ${{ matrix.env }} ruff
+
+      - name: Compare raw counts, QC and plot bytes for three related BAM fixtures
+        run: |
+          pixi run -e py312 python -u - <<'PY'
+          import csv
+          import os
+          import platform
+          import shutil
+          import statistics
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          import deeptools.plotFingerprint as fp
+          import numpy as np
+          import pysam
+          import scipy
+
+          print("ENV", platform.python_version(),np.__version__,scipy.__version__,pysam.__version__,fp.__file__)
+          src = Path('pydeeptools/deeptools/plotFingerprint.py')
+          assert Path(fp.__file__).resolve() == src.resolve()
+          assert fp.MAXLEN == 10_000_000
+          cli = shutil.which('plotFingerprint')
+          assert cli
+          print('ENV entry point',cli,Path(cli).read_text()[:260])
+          versions={'base':subprocess.check_output(['git','show','HEAD^:'+str(src)]),'candidate':src.read_bytes()}
+          assert versions['candidate']==subprocess.check_output(['git','show','HEAD:'+str(src)]) and versions['candidate']!=versions['base']
+          data=src.parent/'test/test_data'
+          samples=['paired_chr2L','alignmentSieve1','alignmentSieve1.filtered']
+          files=[]
+          for name in samples:
+              bam=name+'.bam'
+              pysam.sort('-o',bam,str(data/bam))
+              pysam.index(bam)
+              with pysam.AlignmentFile(bam) as f:
+                  print("INPUT",name,f.mapped,f.unmapped,len(f.references),sum(f.lengths))
+                  assert f.mapped>0
+              files.append(bam)
+          opts=['-b',*files,'-l','all','kept','filtered','--JSDsample',files[0],
+                '--numberOfSamples','50000','--binSize','500','-p','1']
+          os.environ.update(PYTHONDONTWRITEBYTECODE='1',MPLBACKEND='Agg')
+          stats={key:[] for key in versions}
+          expected=None
+          for i in range(5):
+              for k in (['base','candidate'] if i%2==0 else ['candidate','base']):
+                  # Only swap the one Python source module on the disposable runner.
+                  src.write_bytes(versions[k])
+                  loaded=subprocess.check_output([sys.executable,'-c','from pathlib import Path; import deeptools.plotFingerprint as f,sys; assert f.MAXLEN==10_000_000; sys.stdout.buffer.write(Path(f.__file__).read_bytes())'])
+                  assert loaded==versions[k]
+                  out=Path(f'{k}-{i}')
+                  out.mkdir()
+                  raw,quality,png=(out/x for x in ['raw.tsv','quality.tsv','fingerprint.png'])
+                  cmd=['/usr/bin/time','-f','%M','-o',str(out/'rss'),cli,*opts,'--outRawCounts',str(raw),'--outQualityMetrics',str(quality),'--plotFile',str(png)]
+                  start=time.perf_counter()
+                  subprocess.run(cmd,check=True)
+                  sec=time.perf_counter()-start
+                  rss=int((out/'rss').read_text().strip())/1024
+                  payload=[path.read_bytes() for path in (raw,quality,png)]
+                  if expected is None:
+                      expected=payload
+                      rows=list(csv.DictReader(quality.open(),delimiter='\t'))
+                      assert len(rows)==3 and [row['Sample'] for row in rows]==['all','kept','filtered']
+                      js=[float(row['JS Distance']) for row in rows]
+                      synth=[float(row['Synthetic JS Distance']) for row in rows]
+                      print('CONTROL JSD',js,'synthetic',synth)
+                      assert np.isnan(js[0]) and all(0<x<=1 for x in js[1:]) and np.isfinite(synth).all()
+                      counts=np.loadtxt(raw,skiprows=2,dtype=np.int64)
+                      print('CONTROL',counts.shape,'raw totals',counts.sum(axis=0),'bytes',list(map(len,expected)))
+                      assert counts.shape[0]>1 and counts.shape[1]==3 and (counts.sum(axis=0)>0).all()
+                      assert payload[2].startswith(b'\x89PNG')
+                  for tag,x,y in zip(('raw','quality','png'),payload,expected,strict=True):
+                      assert x==y,(k,i,tag,len(x),len(y))
+                  print('SAMPLES',i,k,round(sec,4),round(rss,2),'all outputs identical')
+                  if i:
+                      stats[k].append((sec,rss))
+          src.write_bytes(versions['candidate'])
+          (a,b),(c,d)=[list(map(statistics.median,zip(*v))) for v in stats.values()]
+          print(f'RESULT full plotFingerprint CLI {a:.3f} -> {c:.3f} s {a/c:.3f}x peak RSS {b:.2f} -> {d:.2f} MiB saved {100*(1-d/b):.2f}%')
+          PY
+          git diff --exit-code HEAD -- pydeeptools/deeptools/plotFingerprint.py
+
+  cargo_test:
+    name: run cargo test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+       with:
+        persist-credentials: false
+          ref: 12a0f540dcc6037b9d59f7e33b929e0d2f242645
+          fetch-depth: 2
+      - run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 12a0f540dcc6037b9d59f7e33b929e0d2f242645
+          test "$(git rev-parse HEAD^)" = a5a977478514a9c9f55f380b0565cbccb63f6534
+      - run: rustup update stable && rustup default stable
+      - name: cargo build (core only)
+       run: cargo build --locked --verbose --no-default-features
+       env:
+         RUSTFLAGS: "-D warnings"
+      - name: cargo test (core only)
+       run: cargo test --locked --verbose --no-default-features
+       env:
+         RUSTFLAGS: "-D warnings"
+      - name: cargo build (python extension)
+       run: cargo build --locked --verbose
+      - name: cargo test (python extension)
+       run: cargo test --locked --verbose
+      - name: core crate has no pyo3 dependency
+       run: |
+        cargo tree -e normal,build --prefix none --no-default-features > tree.txt
+        ! grep -q '^pyo3' tree.txt
