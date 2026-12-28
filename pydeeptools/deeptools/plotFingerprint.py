@@ -236,6 +236,14 @@ def getCHANCE(args, idx, mat):
     return [pcenrich, diffenrich, CHANCEdivergence]
 
 
+def _coverageHistogram(values):
+    # Filter before truncating so positive fractions still contribute to bin 0.
+    values = np.asarray(values)
+    bins = np.minimum(values[values > 0], np.int64(MAXLEN - 1)).astype(int, copy=False)
+    # Empty trailing bins repeat the last CDF point. Keep two points for interpolation.
+    return np.bincount(bins, minlength=2)
+
+
 def getSyntheticJSD(vec):
     """
     This is largely similar to getJSD, with the 'input' sample being a Poisson distribution with lambda the average coverage in the IP bins
@@ -243,16 +251,9 @@ def getSyntheticJSD(vec):
     lamb = np.mean(vec)  # Average coverage
     coverage = np.sum(vec)
 
-    chip = np.zeros(MAXLEN, dtype=int)
-    for val in vec:
-        # N.B., we need to clip past the end of the array
-        if val >= MAXLEN:
-            val = MAXLEN - 1
-        # This effectively removes differences due to coverage percentages
-        if val > 0:
-            chip[int(val)] += 1
+    chip = _coverageHistogram(vec)
     input = coverage * poisson.pmf(np.arange(1, MAXLEN), lamb)
-    if chip[-1] > 0:
+    if len(chip) == MAXLEN and chip[-1] > 0:
         print(f"{chip[-1]} bins had coverage over the maximum value of {MAXLEN} during synthetic JSD computation")
 
     return getJSDcommon(chip, input)
@@ -279,28 +280,12 @@ def getJSD(args, idx, mat):
     if refIdx == idx:
         return np.nan
 
-    # These will hold the coverage histograms
-    chip = np.zeros(MAXLEN, dtype=int)
-    input = np.zeros(MAXLEN, dtype=int)
-    for row in mat:
-        # ChIP
-        val = row[idx]
-        # N.B., we need to clip past the end of the array
-        if val >= MAXLEN:
-            val = MAXLEN - 1
-        # This effectively removes differences due to coverage percentages
-        if val > 0:
-            chip[int(val)] += 1
-
-        # Input
-        val = row[refIdx]
-        if val >= MAXLEN:
-            val = MAXLEN - 1
-        if val > 0:
-            input[int(val)] += 1
-    if input[-1] > 0:
+    mat = np.asarray(mat)
+    chip = _coverageHistogram(mat[:, idx])
+    input = _coverageHistogram(mat[:, refIdx])
+    if len(input) == MAXLEN and input[-1] > 0:
         print(f"{input[-1]} bins had coverage over the maximum value of {MAXLEN} in the input sample")
-    if chip[-1] > 0:
+    if len(chip) == MAXLEN and chip[-1] > 0:
         print(f"{chip[-1]} bins had coverage over the maximum value of {MAXLEN} in the ChIP sample")
 
     return getJSDcommon(chip, input)
@@ -310,23 +295,21 @@ def getJSDcommon(chip, input):
     """
     This is a continuation of getJSD to allow getSyntheticJSD to reuse code
     """
-    def signalAndBinDist(x):
-        x = np.array(x)
+    def interpolateSignal(x):
+        x = np.asarray(x)
         (n,) = x.shape
-        signalValues = np.array(list(range(n)))
-        totalSignal = x * signalValues
+        totalSignal = x * np.arange(n)
         normalizedTotalSignal = np.cumsum(totalSignal) / np.sum(totalSignal).astype("float")
-        binDist = np.cumsum(x).astype("float") / sum(x)
-        interpolater = interpolate.interp1d(binDist, normalizedTotalSignal, kind='linear', bounds_error=False, fill_value=(0, 1))
-        return (binDist, normalizedTotalSignal, interpolater)
+        binDist = np.cumsum(x).astype("float", copy=False)
+        binDist /= binDist[-1:]
+        # Cumulative histogram counts are already in nondecreasing order.
+        interpolater = interpolate.interp1d(binDist, normalizedTotalSignal, kind='linear',
+                                            bounds_error=False, fill_value=(0, 1), copy=False, assume_sorted=True)
+        return interpolater(np.arange(0, 1.00001, 0.00001))
 
-    # Interpolate the signals to evenly spaced bins, which also removes 0-coverage bins
-    chipSignal = signalAndBinDist(chip)
-    inputSignal = signalAndBinDist(input)
-
-    # These are basically CDFs
-    inputSignalInterp = inputSignal[2](np.arange(0, 1.00001, 0.00001))
-    chipSignalInterp = chipSignal[2](np.arange(0, 1.00001, 0.00001))
+    # Interpolate one sample at a time so only its evenly spaced CDF is retained.
+    chipSignalInterp = interpolateSignal(chip)
+    inputSignalInterp = interpolateSignal(input)
 
     # If there are no low coverage bins then you can get nan as the first interpolated value.
     # That should instead be some small value
