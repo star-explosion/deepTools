@@ -1,11 +1,11 @@
-name: Check plotFingerprint coverage, QC and reference on b26d0a01
-on:
-  push:
-    branches: ['verify/qc-coverage-b26d0a01']
+name: tests_pytest
+run-name: Verify plotFingerprint on b26d0a01 including appended reference
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
   suite:
+    if: github.ref == 'refs/heads/verify/dispatch-fingerprint-a934a68f'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
@@ -40,6 +40,7 @@ jobs:
           pixi run -e ${{ matrix.env }} python -m build
           pixi run -e ${{ matrix.env }} bash -c "pip install dist/*.whl"
   check:
+    if: github.ref == 'refs/heads/verify/dispatch-fingerprint-a934a68f'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -140,6 +141,7 @@ jobs:
           PY
           git diff --exit-code HEAD -- pydeeptools
   scaling:
+    if: github.ref == 'refs/heads/verify/dispatch-fingerprint-a934a68f'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
@@ -291,6 +293,7 @@ jobs:
           PY
           git diff --exit-code HEAD -- pydeeptools/deeptools/plotFingerprint.py
   cargo_test:
+      if: github.ref == 'refs/heads/verify/dispatch-fingerprint-a934a68f'
       name: run cargo test
       runs-on: ubuntu-24.04
       timeout-minutes: 25
