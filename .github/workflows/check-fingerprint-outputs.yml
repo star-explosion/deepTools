@@ -1,0 +1,127 @@
+name: Exercise plotFingerprint sample order and reference modes
+on:
+  push:
+    branches: ['verify/jsd-order-381c71f']
+permissions:
+  contents: read
+jobs:
+  scaling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [py312]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          environments: ${{ matrix.env }}
+      - name: Build with the upstream Pixi environment
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = "381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd"
+          python scripts/check_version_sync.py
+          python scripts/check_galaxy_wrapper_args.py
+          test "$(git rev-parse HEAD^)" = "a5a977478514a9c9f55f380b0565cbccb63f6534"
+          pixi run -e ${{ matrix.env }} build
+          pixi run -e ${{ matrix.env }} ruff
+
+      - name: Compare raw and QC outputs and verify upstream sample values
+        run: |
+          pixi run -e py312 python -u - <<'PY'
+          import csv
+          import os
+          import platform
+          import shutil
+          import statistics
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          import deeptools.plotFingerprint as fp
+          import numpy as np
+          import pysam
+          import scipy
+
+          print("ENV", platform.python_version(),np.__version__,scipy.__version__,pysam.__version__,fp.__file__)
+          src = Path('pydeeptools/deeptools/plotFingerprint.py')
+          assert Path(fp.__file__).resolve() == src.resolve()
+          assert fp.MAXLEN == 10_000_000
+          cli = shutil.which('plotFingerprint')
+          assert cli
+          print('ENV entry point',cli,Path(cli).read_text()[:260])
+          versions={'base':subprocess.check_output(['git','show','HEAD^:'+str(src)]),'candidate':src.read_bytes()}
+          assert versions['candidate']==subprocess.check_output(['git','show','HEAD:'+str(src)]) and versions['candidate']!=versions['base']
+          import math
+          data=src.parent/'test/test_data'
+          paths=['test1.bam','test2.bam']
+          for name in paths:
+              for ext in ('','.bai'):
+                  shutil.copyfile(data/(name+ext),name+ext)
+              with pysam.AlignmentFile(name) as bam:
+                  assert bam.has_index() and bam.mapped>0
+                  print('INPUT',name,bam.mapped)
+          modes={'no_ref':['-b',*paths],
+                 'in_list':['-b',*paths,'--JSDsample',paths[0]],
+                 'added':['-b',paths[1],'--JSDsample',paths[0]],
+                 'last':['-b',paths[1],paths[0],'--JSDsample',paths[0]],
+                 'other':['-b',*paths,'--JSDsample',paths[1]]}
+          os.environ.update(PYTHONDONTWRITEBYTECODE='1',MPLBACKEND='Agg',PYTHONPYCACHEPREFIX=str(Path.cwd()/'empty-cache'))
+          values={}
+          for k in ('base','candidate'):
+              src.write_bytes(versions[k])
+              loaded=subprocess.check_output([sys.executable,'-c','from pathlib import Path; import deeptools.plotFingerprint as f,sys; assert f.MAXLEN==10_000_000; sys.stdout.buffer.write(Path(f.__file__).read_bytes())'])
+              assert loaded==versions[k]
+              for proc in (1,2):
+                  for label,opts in modes.items():
+                      if proc==2 and label not in ('added','no_ref'):continue
+                      out=Path(f'{label}-{proc}-{k}')
+                      out.mkdir()
+                      raw,quality=out/'raw.tsv',out/'metrics.tsv'
+                      cmd=[cli,*opts,'-p',str(proc),'--smartLabels','--outRawCounts',str(raw),'--outQualityMetrics',str(quality)]
+                      p=subprocess.run(cmd,capture_output=True)
+                      assert p.returncode==0,(k,cmd,p.stderr[-650:])
+                      pair=(raw.read_bytes(),quality.read_bytes())
+                      assert all(pair)
+                      with quality.open() as s:
+                          rows=list(csv.DictReader(s,delimiter='\t'))
+                      names=[row['Sample'] for row in rows]
+                      assert names==(['test2','test1'] if label in ('added','last') else ['test1','test2']),names
+                      rows={row['Sample']:row for row in rows}
+                      assert ('JS Distance' in rows['test1'])==(label!='no_ref')
+                      synth=[float(rows[t]['Synthetic JS Distance']) for t in ('test1','test2')]
+                      assert all(math.isfinite(x) and 0<=x<=1 for x in synth)
+                      if proc==1:
+                          for name,auc in [('test1',0.39310288701202156),('test2',0.3641251150405128)]:
+                              assert abs(float(rows[name]['AUC'])-auc)<1e-4,(name,rows[name])
+                      obs=None
+                      if label!='no_ref':
+                          ref,query=('test2','test1')if label=='other' else ('test1','test2')
+                          assert math.isnan(float(rows[ref]['JS Distance']))
+                          obs=float(rows[query]['JS Distance'])
+                          assert 0<=obs<=1
+                          if proc==1:assert abs(obs-0.078613413909822)<1e-4
+                      print('OUTPUT',k,label,proc,names,obs,synth,len(pair[0]),len(pair[1]))
+                      if k=='base':values[label,proc]=(pair,synth,obs)
+                      else: assert values[label,proc]==(pair,synth,obs),(label,proc)
+              # Record the command's existing behavior when only the sample has a manual label.
+              p=subprocess.run([cli,*modes['added'],'-l','treated','--outQualityMetrics',str(Path(k+'-manual.tsv'))],capture_output=True)
+              print('MANUAL',k,p.returncode,p.stderr[-165:])
+              status=(p.returncode,p.stderr)
+              if k=='base':manual=status
+              else:assert manual==status
+          src.write_bytes(versions['candidate'])
+          assert len(values)==7 and values['last',1]==values['added',1]
+          assert all(values[k,1][1]==values['no_ref',1][1] for k in modes)
+          assert values['no_ref',2][1]==values['added',2][1]
+          assert math.isclose(values['other',1][2],values['in_list',1][2],rel_tol=0,abs_tol=1e-14)
+          print('MATCH 7 paired byte comparisons of raw and QC output, including added reference, no reference, swapped roles and two workers')
+          print('MATCH same reference last and appended, identical per-sample synthetic distances and symmetric observed distance')
+          PY
+          git diff --exit-code HEAD -- pydeeptools/deeptools/plotFingerprint.py
