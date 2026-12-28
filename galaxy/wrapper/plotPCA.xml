@@ -1,0 +1,157 @@
+<tool id="deeptools_plot_pca" name="plotPCA" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@GALAXY_VERSION@">
+    <description>Generate principal component analysis (PCA) plots from multiBamSummary or multiBigwigSummary output</description>
+    <macros>
+        <token name="@BINARY@">plotPCA</token>
+        <import>deepTools_macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <command>
+<![CDATA[
+        #import shlex
+        @BINARY@
+            --corData '$corData'
+            --plotTitle '$plotTitle'
+            #if $custom_sample_labels_conditional.custom_labels_select == 'Yes':
+                --labels $custom_sample_labels_conditional.labels ## do not add quotes as the input might contain quotes
+            #end if
+            --plotFile '$outFileName'
+            --plotFileFormat '$outFileFormat'
+            #if str($advancedOpt.showAdvancedOpt) == 'yes':
+                @PLOTWIDTHHEIGHT@
+                $advancedOpt.log2
+                --PCs $advancedOpt.PCs
+                --ntop $advancedOpt.ntop
+                #if str($advancedOpt.colors).strip():
+                    --colors #echo ' '.join(shlex.quote(x) for x in shlex.split(str($advancedOpt.colors)))#
+                #end if
+                #if str($advancedOpt.markers).strip():
+                    --markers #echo ' '.join(shlex.quote(x) for x in shlex.split(str($advancedOpt.markers)))#
+                #end if
+                $advancedOpt.addLabels
+                $advancedOpt.ggplot
+            #end if
+            #if $outFileNameData:
+                --outFileNameData '$output_outFileNameData'
+            #end if
+]]>
+    </command>
+    <inputs>
+        <param name="corData" format="deeptools_coverage_matrix" type="data" label="Matrix file from the multiBamSummary or multiBigwigSummary tools"/>
+        <expand macro="input_image_file_format" />
+        <expand macro="plotTitle" />
+        <expand macro="custom_sample_labels" />
+        <param argument="--outFileNameData" type="boolean" label="Save the matrix of PCA and eigenvalues underlying the plot."/>
+        <expand macro="advancedOpt_scaffold">
+            <expand macro="plotWidthHeight" PLOTWIDTH="12.0" PLOTHEIGHT="10.0" />
+            <param argument="--PCs" label="Principal components to plot" value="1 2" type="text"
+                help="The principal components to plot. If specified, you must provide two different integers, greater than zero, separated by a space. An example (and the default) is '1 2'." />
+            <param argument="--ntop" label="Number of rows to use" value="1000" type="integer"
+                help="Use only the top N most variable rows in the original matrix. Specifying 0 will result in all rows being used. The default is 1000." />
+            <param argument="--log2" type="boolean" truevalue="--log2" falsevalue="" label="log2 transform data" help="log2 transform the datapoints prior to computing the PCA. Note that 0.01 is added to all values to prevent 0 values from becoming -infinity. Using this option with input that contains negative values will result in an error." />
+            <param argument="--colors" type="text" label="Symbol colors" value="" optional="true"
+                help="A list of colors for the symbols. Color names and html hex string (e.g., #eeff22) are accepted. Separate colors by spaces, for example: red blue #eeff22. If not specified, the symbols will be given automatic colors.">
+                <sanitizer>
+                    <valid initial="string.printable"/>
+                </sanitizer>
+            </param>
+            <param argument="--markers" type="text" label="Custom markers" value="" optional="true"
+                help="A list of markers for the symbols. (e.g., '&lt;','&gt;','o') are accepted. The marker values should be space separated. For example, 's' 'o' 's' 'o'. If not specified, the symbols will be given automatic shapes.">
+                <sanitizer>
+                    <valid initial="string.printable"/>
+                </sanitizer>
+            </param>
+            <param argument="--addLabels" type="boolean" label="Add Labels to the plot"
+                help="If specified, the labels will be added next to points also legend is omitted."
+                truevalue="--addLabels" falsevalue="" />
+            <expand macro="ggplot" />
+        </expand>
+    </inputs>
+    <outputs>
+        <expand macro="output_image_file_format_not_nested" />
+        <data format="tabular" name="output_outFileNameData" label="${tool.name} on ${on_string}: PCA matrix">
+            <filter>outFileNameData</filter>
+        </data>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="1">
+            <param name="corData" value="multiBamSummary_pca.npz" ftype="deeptools_coverage_matrix"/>
+            <param name="outFileFormat" value="png"/>
+            <conditional name="advancedOpt">
+                <param name="showAdvancedOpt" value="yes"/>
+                <param name="colors" value="#ff0000 blue green"/>
+                <param name="markers" value="'&lt;' '&gt;' o"/>
+            </conditional>
+            <output name="outFileName" ftype="png">
+                <assert_contents>
+                    <has_size min="100"/>
+                </assert_contents>
+            </output>
+            <assert_command>
+                <has_text text="--colors '#ff0000' blue green"/>
+                <has_text text="--markers '&lt;' '&gt;' o"/>
+            </assert_command>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="corData" value="multiBamSummary_pca.npz" ftype="deeptools_coverage_matrix" />
+            <param name="plotTitle" value="Test Plot" />
+            <param name="outFileFormat" value="png" />
+            <param name="advancedOpt|showAdvancedOpt" value="yes" />
+            <output name="outFileName" file="plotPCA_result1.png" ftype="png" compare="image_diff" eps="0.1" />
+        </test>
+        <test expect_num_outputs="2">
+            <param name="corData" value="multiBamSummary_pca.npz" ftype="deeptools_coverage_matrix" />
+            <param name="plotTitle" value="Test Plot" />
+            <param name="outFileFormat" value="png" />
+            <param name="outFileNameData" value="True" />
+            <output name="outFileName" file="plotPCA_result2.png" ftype="png" compare="image_diff" eps="0.1" />
+            <output name="output_outFileNameData" ftype="tabular">
+                <assert_contents>
+                    <has_n_columns n="5" />
+                    <has_line_matching expression="Component\talignmentSieve.bam\talignmentSieve3.bam\talignmentSieve4.bam\tEigenvalue" />
+                    <has_line_matching expression="1\t-?16\.92016\d*\t.*\t748\.5500\d*" />
+                    <has_line_matching expression="2\t-?1\.174202\d*\t.*" />
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help>
+<![CDATA[
+
+What it does
+------------
+
+This tool takes the **default output file** of ``multiBamSummary`` or ``multiBigwigSummary`` to perform a principal component analysis (PCA).
+
+Output
+------
+
+The result is a panel of two plots:
+
+1. The projection (score) of each sample on the desired **two principal components**.
+2. The **Scree plot** for principal components where the bars represent the eigenvalues the red line traces the amount of variability is explained by the individual components in a cumulative manner.
+
+Example plot
+------------
+
+.. image:: $PATH_TO_IMAGES/plotPCA_annotated.png
+   :width: 600
+   :height: 315
+
+-----
+
+Theoretical Background
+----------------------
+
+Principal component analysis (PCA) can be used, for example, to determine whether **samples display greater variability** between experimental conditions than between replicates of the same treatment. PCA is also useful to identify unexpected patterns, such as those caused by batch effects or outliers.
+Principal components represent the directions along which the variation in the data is maximal, so that the information (e.g., read coverage values) from thousands of regions can be represented by just a few dimensions.
+
+PCA is not necessarily meant to identify unknown groupings or clustering; it is up to the researcher to determine the experimental or technical reason underlying the principal components.
+
+
+-----
+
+@REFERENCES@
+]]>
+    </help>
+    <expand macro="citations" />
+</tool>

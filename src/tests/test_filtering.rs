@@ -1,0 +1,379 @@
+use crate::covcalc::{Region, Revalue};
+use crate::filtering::{Alignmentfilters, BlacklistIndex};
+
+fn region(chrom: &str, start: u32, end: u32) -> Region {
+    Region {
+        chrom: chrom.to_string(),
+        start: Revalue::U(start),
+        end: Revalue::U(end),
+        score: String::from("."),
+        strand: String::from("+"),
+        name: String::from("test"),
+        regionlength: end - start,
+    }
+}
+
+mod blacklist_index_tests {
+    use super::*;
+
+    #[test]
+    fn test_contains_inside_region() {
+        let regions = vec![region("chr1", 100, 200)];
+        let idx = BlacklistIndex::from_regions(&regions);
+        assert!(idx.contains("chr1", 150));
+    }
+
+    #[test]
+    fn test_contains_at_region_boundaries() {
+        let regions = vec![region("chr1", 100, 200)];
+        let idx = BlacklistIndex::from_regions(&regions);
+        assert!(idx.contains("chr1", 100));
+        assert!(idx.contains("chr1", 199));
+        assert!(!idx.contains("chr1", 200)); // BED end is exclusive
+    }
+
+    #[test]
+    fn test_overlaps_half_open() {
+        let idx = BlacklistIndex::from_regions(&[region("chr1", 100, 200)]);
+        assert!(!idx.overlaps("chr1", 50, 100)); // adjacent, no overlap
+        assert!(idx.overlaps("chr1", 50, 101));
+        assert!(idx.overlaps("chr1", 90, 300)); // read spans the whole region
+        assert!(!idx.overlaps("chr1", 200, 250));
+    }
+
+    #[test]
+    fn test_does_not_contain_outside_region() {
+        let regions = vec![region("chr1", 100, 200)];
+        let idx = BlacklistIndex::from_regions(&regions);
+        assert!(!idx.contains("chr1", 99));
+        assert!(!idx.contains("chr1", 201));
+    }
+
+    #[test]
+    fn test_unknown_chrom_returns_false() {
+        let regions = vec![region("chr1", 100, 200)];
+        let idx = BlacklistIndex::from_regions(&regions);
+        assert!(!idx.contains("chr2", 150));
+    }
+
+    #[test]
+    fn test_multiple_non_overlapping_regions() {
+        let regions = vec![region("chr1", 100, 200), region("chr1", 500, 600)];
+        let idx = BlacklistIndex::from_regions(&regions);
+        assert!(idx.contains("chr1", 550));
+        assert!(!idx.contains("chr1", 300));
+    }
+
+    #[test]
+    fn test_unsorted_input_regions_are_handled() {
+        let regions = vec![region("chr1", 500, 600), region("chr1", 100, 200)];
+        let idx = BlacklistIndex::from_regions(&regions);
+        assert!(idx.contains("chr1", 150));
+        assert!(idx.contains("chr1", 550));
+    }
+
+    #[test]
+    fn test_nested_regions() {
+        let regions = vec![
+            region("chr1", 100, 1000),
+            region("chr1", 200, 300),
+            region("chr1", 400, 500),
+        ];
+        let idx = BlacklistIndex::from_regions(&regions);
+        assert!(idx.contains("chr1", 350));
+        assert!(idx.contains("chr1", 700));
+        assert!(!idx.contains("chr1", 1001));
+    }
+
+    #[test]
+    fn test_empty_index_never_contains() {
+        let idx = BlacklistIndex::from_regions(&[]);
+        assert!(!idx.contains("chr1", 1));
+    }
+}
+
+mod alignmentfilters_new_tests {
+    use super::*;
+
+    #[test]
+    fn test_defaults_disable_filter_and_manipulate() {
+        let af = Alignmentfilters::new(
+            None, None, None, None, None, None, None, None, None, None, None, None,
+        );
+        assert!(!af.filter);
+        assert!(!af.manipulate);
+    }
+
+    #[test]
+    fn test_min_mapping_quality_enables_filter() {
+        let af = Alignmentfilters::new(
+            None,
+            Some(10),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(af.filter);
+        assert!(!af.manipulate);
+        assert_eq!(af.minmappingquality, 10);
+    }
+
+    #[test]
+    fn test_blacklist_enables_filter() {
+        let regions = vec![region("chr1", 100, 200)];
+        let af = Alignmentfilters::new(
+            Some(regions),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(af.filter);
+    }
+
+    #[test]
+    fn test_extendreads_enables_manipulate_and_defaults_to_auto() {
+        let af = Alignmentfilters::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+        );
+        assert!(af.manipulate);
+        assert!(af.extendreads);
+        assert!(af.extendreads_auto);
+    }
+
+    #[test]
+    fn test_extendreads_with_explicit_len_disables_auto() {
+        let af = Alignmentfilters::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            Some(150),
+            None,
+        );
+        assert!(af.manipulate);
+        assert!(!af.extendreads_auto);
+        assert_eq!(af.extendreadslen, 150);
+    }
+
+    #[test]
+    fn test_offset_enables_manipulate_only() {
+        let af = Alignmentfilters::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some((1, 2)),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(af.manipulate);
+        assert!(!af.filter);
+    }
+
+    #[test]
+    fn test_mnase_enables_manipulate_only() {
+        let af = Alignmentfilters::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(af.manipulate);
+        assert!(!af.filter);
+    }
+
+    #[test]
+    fn test_centerreads_alone_does_not_enable_manipulate() {
+        let af = Alignmentfilters::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        );
+        assert!(!af.manipulate);
+    }
+
+    #[test]
+    fn test_filterrnastrand_enables_filter() {
+        let af = Alignmentfilters::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(String::from("forward")),
+            None,
+            None,
+            None,
+        );
+        assert!(af.filter);
+    }
+}
+
+mod mnase_centre_tests {
+    use super::*;
+    use rust_htslib::bam::record::{Cigar, CigarString, Record};
+
+    fn mnase_filters() -> Alignmentfilters {
+        Alignmentfilters::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true), // MNase mode
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn proper_pair_forward_read(pos: i64, insert_size: i64) -> Record {
+        let mut rec = Record::new();
+        rec.set(
+            b"frag",
+            Some(&CigarString(vec![Cigar::Match(50)])),
+            &[b'A'; 50],
+            &[30u8; 50],
+        );
+        rec.set_tid(0);
+        rec.set_pos(pos);
+        rec.set_flags(99); // paired, proper pair, mate reverse, first in pair
+        rec.set_mtid(0);
+        rec.set_mpos(pos + insert_size - 50);
+        rec.set_insert_size(insert_size);
+        rec
+    }
+
+    #[test]
+    fn test_mnase_even_fragment_two_central_bases() {
+        // fragment [100, 250): central bases 174 and 175
+        let af = mnase_filters();
+        let rec = proper_pair_forward_read(100, 150);
+        assert_eq!(af.manipulate_record(&rec), Some(vec![174, 175]));
+    }
+
+    #[test]
+    fn test_mnase_odd_fragment_three_central_bases() {
+        // fragment [100, 249): centre 174, documented bases 173, 174, 175
+        let af = mnase_filters();
+        let rec = proper_pair_forward_read(100, 149);
+        assert_eq!(af.manipulate_record(&rec), Some(vec![173, 174, 175]));
+        // fragment [1000, 1131): centre 1065
+        let rec = proper_pair_forward_read(1000, 131);
+        assert_eq!(af.manipulate_record(&rec), Some(vec![1064, 1065, 1066]));
+    }
+}
+
+mod fraglen_filter_tests {
+    use super::*;
+    use rust_htslib::bam::record::{Cigar, CigarString, Record};
+
+    fn fraglen_filters(min: Option<u32>, max: Option<u32>) -> Alignmentfilters {
+        Alignmentfilters::new(
+            None, None, None, None, min, max, None, None, None, None, None, None,
+        )
+    }
+
+    fn read(flags: u16, insert_size: i64) -> Record {
+        let mut rec = Record::new();
+        rec.set(
+            b"r",
+            Some(&CigarString(vec![Cigar::Match(50)])),
+            &[b'A'; 50],
+            &[30u8; 50],
+        );
+        rec.set_tid(0);
+        rec.set_pos(100);
+        rec.set_flags(flags);
+        rec.set_insert_size(insert_size);
+        rec
+    }
+
+    #[test]
+    fn test_min_only_keeps_longer_fragments() {
+        let af = fraglen_filters(Some(100), None);
+        assert!(!af.filter_record(&read(99, 150), "chr1"));
+        assert!(af.filter_record(&read(99, 50), "chr1"));
+    }
+
+    #[test]
+    fn test_min_only_single_end() {
+        let af = fraglen_filters(Some(30), None);
+        assert!(!af.filter_record(&read(0, 0), "chr1"));
+    }
+
+    #[test]
+    fn test_max_only_drops_longer_fragments() {
+        let af = fraglen_filters(None, Some(200));
+        assert!(!af.filter_record(&read(99, 150), "chr1"));
+        assert!(af.filter_record(&read(99, 250), "chr1"));
+    }
+
+    #[test]
+    fn test_min_and_max() {
+        let af = fraglen_filters(Some(100), Some(200));
+        assert!(!af.filter_record(&read(99, 150), "chr1"));
+        assert!(af.filter_record(&read(99, 50), "chr1"));
+        assert!(af.filter_record(&read(99, 250), "chr1"));
+    }
+}

@@ -1,4 +1,4 @@
-name: Check MACS3 QC without a reference and with an appended control against integer rank intervals
+name: Verify plotFingerprint on MACS3 counts in both reference modes
 on:
   push:
     branches: ['verify/ctcf-qc-modes-381c71f']
