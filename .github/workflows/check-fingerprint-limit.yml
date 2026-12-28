@@ -1,0 +1,105 @@
+name: Check plotFingerprint CLI column mapping and an identical sample control
+on:
+  push:
+    branches: ['verify/jsd-three-columns-381c71f']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [positions, options]
+    env:
+      GROUP: ${{ matrix.group }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          environments: py312
+      - name: Build the original Pixi environment and check revisions
+        run: |
+          test "$(git rev-parse HEAD)" = "381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd"
+          test "$(git rev-parse HEAD^)" = "a5a977478514a9c9f55f380b0565cbccb63f6534"
+          git diff --check HEAD^ HEAD
+          pixi run -e py312 build
+      - name: Check CLI sample mapping against the parent and known values
+        run: |
+          pixi run -e py312 python -u - <<'PY'
+          from pathlib import Path
+          import csv, math, os, platform, shutil, subprocess, sys
+          import numpy as np
+          import scipy
+          import deeptools.plotFingerprint as fp
+
+          src=Path('pydeeptools/deeptools/plotFingerprint.py')
+          assert src.resolve()==Path(fp.__file__).resolve() and fp.MAXLEN==10_000_000
+          exe=shutil.which("plotFingerprint")
+          assert exe
+          print('ENV',platform.python_version(),np.__version__,scipy.__version__,fp.MAXLEN,exe)
+          old=subprocess.check_output(['git','show','HEAD^:'+str(src)])
+          new=subprocess.check_output(['git','show','HEAD:'+str(src)])
+          assert old!=new and src.read_bytes()==new
+          for tag,name in [('a','test1'),('b','test2'),('c','test1')]:
+              for suffix in ('.bam','.bam.bai'):
+                  shutil.copyfile(src.parent/'test/test_data'/(name+suffix),tag+suffix)
+          print("INPUT a and c are identical copies of test1, b is test2")
+          cases={
+              "positions":[('abc','a',1),('bac','a',1),('bca','a',1)],
+              "options":[('bc','a',1),('ab','b',1),('ab',None,2)]
+          }
+          expected_auc={'a':0.39310288701202156,'b':0.3641251150405128,'c':0.39310288701202156}
+          os.environ.update(PYTHONDONTWRITEBYTECODE='1',PYTHONPYCACHEPREFIX=str(Path.cwd()/'empty-cache'),MPLBACKEND='Agg')
+          control={}
+          for order,ref,workers in cases[os.environ['GROUP']]:
+              args=['-b',*[s+'.bam' for s in order],'-p',str(workers),'--smartLabels']
+              if ref:
+                  args.extend(['--JSDsample',ref+'.bam'])
+              actual_order=order+(ref if ref and ref not in order else '')
+              for label,code in [('parent',old),('candidate',new)]:
+                  src.write_bytes(code)
+                  loaded=subprocess.check_output([sys.executable,'-c','from pathlib import Path;import sys,deeptools.plotFingerprint as p;assert p.MAXLEN==10000000;sys.stdout.buffer.write(Path(p.__file__).read_bytes())'])
+                  assert loaded==code
+                  prefix=f'{label}-{order}-{ref}'
+                  raw,qc=Path(prefix+'-raw.tsv'),Path(prefix+'-metrics.tsv')
+                  subprocess.run([exe,*args,'--outRawCounts',str(raw),'--outQualityMetrics',str(qc)],check=True)
+                  with qc.open() as fh:
+                      values=list(csv.DictReader(fh,delimiter=chr(9)))
+                  assert [v['Sample'] for v in values]==list(actual_order),values
+                  byname={v['Sample']:v for v in values}
+                  for key,row in byname.items():
+                      assert ('JS Distance' in row)==bool(ref)
+                      if workers==1:
+                          assert abs(float(row['AUC'])-expected_auc[key])<1e-4,row
+                      assert 0<=float(row['Synthetic JS Distance'])<=1,row
+                      if ref:
+                          d=float(row['JS Distance'])
+                          if key==ref:
+                              assert math.isnan(d),row
+                          elif key in ('a','c') and ref=='a':
+                              assert abs(d)<1e-7,row
+                          else:
+                              assert abs(d-0.078613413909822)<1e-4,row
+                  pair=raw.read_bytes(),qc.read_bytes()
+                  assert all(pair)
+                  print('CHECK',label,actual_order,ref,workers,[v.get('JS Distance') for v in values],list(map(len,pair)))
+                  if label=='parent':
+                      previous=pair
+                  else:
+                      assert pair==previous
+                      print('MATCH raw and QC bytes',order,ref,workers)
+                  if os.environ['GROUP']=='positions':
+                      if label in control:
+                          assert control[label]==byname
+                      else:
+                          control[label]=byname
+          src.write_bytes(new)
+          print('PASS',os.environ['GROUP'])
+          PY
+          git diff --exit-code HEAD -- pydeeptools/deeptools/plotFingerprint.py
