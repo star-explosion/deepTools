@@ -1,0 +1,352 @@
+<tool id="deeptools_compute_matrix_operations" name="computeMatrixOperations" version="@TOOL_VERSION@+galaxy@VERSION_SUFFIX@" profile="@GALAXY_VERSION@">
+    <description>Modify or combine the output of computeMatrix in a variety of ways.</description>
+    <macros>
+        <token name="@BINARY@">computeMatrixOperations</token>
+        <import>deepTools_macros.xml</import>
+    </macros>
+    <expand macro="requirements"/>
+    <command>
+<![CDATA[
+        #import shlex
+        @BINARY@
+        #if $submodule.command == "info":
+            info
+            -m '$submodule.matrixFile'
+        #else if $submodule.command == "relabel":
+            relabel
+            -m '$submodule.matrixFile'
+            #if str($submodule.groupLabels).strip():
+                --groupLabels #echo ' '.join(shlex.quote(x) for x in shlex.split(str($submodule.groupLabels)))#
+            #end if
+            #if str($submodule.sampleLabels).strip():
+                --sampleLabels #echo ' '.join(shlex.quote(x) for x in shlex.split(str($submodule.sampleLabels)))#
+            #end if
+        #else if $submodule.command == "subset":
+            subset
+            -m '$submodule.matrixFile'
+            #if str($submodule.groups).strip():
+                --groups #echo ' '.join(shlex.quote(x) for x in shlex.split(str($submodule.groups)))#
+            #end if
+            #if str($submodule.samples).strip():
+                --samples #echo ' '.join(shlex.quote(x) for x in shlex.split(str($submodule.samples)))#
+            #end if
+        #else if $submodule.command == "filterStrand":
+            filterStrand
+            -m '$submodule.matrixFile'
+            #if $submodule.strand:
+                --strand '$submodule.strand'
+            #end if
+        #else if $submodule.command == "filterValues":
+            filterValues
+            -m '$submodule.matrixFile'
+            #if str($submodule.min).strip() != '':
+                --min $submodule.min
+            #end if
+            #if str($submodule.max).strip() != '':
+                --max $submodule.max
+            #end if
+        #else if $submodule.command == "rbind":
+            #set $files=[]
+            #for $f in $submodule.matrixFiles:
+                #silent $files.append(str($f.matrixFile))
+            #end for
+            rbind
+            -m '#echo "' '".join($files)#'
+        #else if $submodule.command == "cbind":
+            cbind
+            #set $files=[]
+            #for $f in $submodule.matrixFiles:
+                #silent $files.append(str($f.matrixFile))
+            #end for
+            -m '#echo "' '".join($files)#'
+        #else if $submodule.command == "sort":
+            sort
+            #set $files=[]
+            #for $f in $submodule.regionsFiles:
+                #silent $files.append(str($f.regionsFile))
+            #end for
+            -m '$submodule.matrixFile'
+            -R '#echo "' '".join($files)#'
+            #if $submodule.transcriptID:
+                --transcriptID '$submodule.transcriptID'
+            #end if
+            #if $submodule.transcript_id_designator:
+                --transcript_id_designator '$submodule.transcript_id_designator'
+            #end if
+        #else if $submodule.command == "dataRange":
+            dataRange
+            -m '$submodule.matrixFile'
+        #end if
+
+        #if $submodule.command == "info" or $submodule.command == "dataRange":
+            > '$outFileTxt'
+        #else:
+            -o '$outFileName'
+        #end if
+]]>
+    </command>
+    <inputs>
+        <conditional name="submodule">
+            <param name="command" type="select" label="Operation type">
+                <option value="info" selected="true">Print information (info)</option>
+                <option value="relabel">Relabel the samples and/or groups (relabel)</option>
+                <option value="subset">Subset by samples and/or groups of regions (subset)</option>
+                <option value="filterStrand">Filter by strand (filterStrand)</option>
+                <option value="filterValues">Filter by min/max value (filterValues)</option>
+                <option value="rbind">Bind matrices, top to bottom (rbind)</option>
+                <option value="cbind">Bind matrices, left to right (cbind)</option>
+                <option value="sort">Sort by region order in specified files (sort)</option>
+                <option value="dataRange">Returns the min, max, median, 10th and 90th percentile of the matrix values per sample (dataRange)</option>
+            </param>
+            <when value="info">
+                <expand macro="matrixFile" />
+            </when>
+
+            <when value="relabel">
+                <expand macro="matrixFile" />
+                <param argument="groupLabels" type="text" optional="true" label="New Region/Group Labels."
+                    help="If blank, the labels are left unchanged, otherwise they're changed to be those provided here. Separate labels by spaces and quote labels containing spaces. You must provide exactly one label for each group of regions.">
+                    <sanitizer>
+                        <valid initial="string.printable"/>
+                    </sanitizer>
+                </param>
+                <param argument="sampleLabels" type="text" optional="true" label="New Sample Labels."
+                    help="If blank, the labels are left unchanged, otherwise they're changed to be those provided here. Separate labels by spaces and quote labels containing spaces. You must provide exactly one label for each sample.">
+                    <sanitizer>
+                        <valid initial="string.printable"/>
+                    </sanitizer>
+                </param>
+            </when>
+
+            <when value="subset">
+                <expand macro="matrixFile" />
+                <param argument="groups" type="text" optional="true" label="Region groups to include."
+                    help="If blank, all region groups are output. Alternatively, one or more groups listed in the output of the 'info' command can be used (separate groups by a space and enclose in quotes if needed)">
+                    <sanitizer>
+                        <valid initial="string.printable"/>
+                    </sanitizer>
+                </param>
+                <param argument="samples" type="text" optional="true" label="Samples to include."
+                    help="If blank, all samples are output. Alternatively, one or more samples listed in the output of the 'info' command can be used (separate sample names by a space and enclose in quotes if needed)">
+                    <sanitizer>
+                        <valid initial="string.printable"/>
+                    </sanitizer>
+                </param>
+            </when>
+
+            <when value="filterStrand">
+                <expand macro="matrixFile" />
+                <param argument="--strand" type="select" label="Only include regions on this strand."
+                    help="Only regions on the desired strand will be included in the output. If you desire to instead remove regions on only one strand (or the . strand), separately run this on the other strand and then use the rbind operation.">
+                    <option value="+">+</option>
+                    <option value="-">-</option>
+                    <option value=".">. (no annotated strand)</option>
+                </param>
+            </when>
+
+            <when value="filterValues">
+                <expand macro="matrixFile" />
+                <param argument="--min" type="float" optional="true" label="Minimum value"
+                       help="Exclude any row in the matrix with a value below this. By default there is no minimum value."/>
+                <param argument="--max" type="float" optional="true" label="Maximum value"
+                       help="Exclude any row in the matrix with a value above this. By default there is no maximum value."/>
+            </when>
+
+            <when value="rbind">
+                <repeat name="matrixFiles" title="Matrix files from computeMatrix" min="2">
+                    <expand macro="matrixFile" />
+                </repeat>
+            </when>
+
+            <when value="cbind">
+                <repeat name="matrixFiles" title="Matrix files from computeMatrix" min="2">
+                    <expand macro="matrixFile" />
+                </repeat>
+            </when>
+
+            <when value="sort">
+                <expand macro="matrixFile" />
+                <repeat name="regionsFiles" title="BED or GTF files of regions" min="1">
+                    <param name="regionsFile" format="bed,gtf" type="data" label="Regions to plot"
+                        help="File, in BED format, containing the regions to plot."/>
+                </repeat>
+                <param argument="--transcriptID" optional="true" value="transcript" type="text"
+                    label="transcript designator"
+                    help="When a GTF file is used to provide regions, only entries with this value as their feature (column 3) will be processed as transcripts. Default: transcript"/>
+                <param argument="--transcript_id_designator" optional="true" value="transcript_id" type="text"
+                    label="transcriptID key designator"
+                    help="Each region has an ID (e.g., ACTB) assigned to it, which for BED files is either column 4 (if it exists)
+                        or the interval bounds. For GTF files this is instead stored in the last column as a key:value pair (e.g.,
+                        as 'transcript_id ACTB', for a key of transcript_id and a value of ACTB). In some cases it can be
+                        convenient to use a different identifier. To do so, set this to the desired key. Default: transcript_id"/>
+            </when>
+
+            <when value="dataRange">
+                <expand macro="matrixFile" />
+            </when>
+        </conditional>
+    </inputs>
+    <outputs>
+        <data format="deeptools_compute_matrix_archive" name="outFileName" label="${tool.name} ${submodule.command} on ${on_string}">
+            <filter>
+            ((
+                submodule['command'] != "info" and submodule['command'] != "dataRange"
+            ))
+            </filter>
+        </data>
+        <data format="txt" name="outFileTxt" label="${tool.name} info on ${on_string}">
+            <filter>
+            ((
+                submodule['command'] == "info" or submodule['command'] == "dataRange"
+            ))
+            </filter>
+        </data>
+    </outputs>
+    <tests>
+        <test expect_num_outputs="1">
+            <conditional name="submodule">
+                <param name="command" value="relabel"/>
+                <param name="matrixFile" value="computeMatrixOperations_multivalue.mat.gz" ftype="deeptools_compute_matrix_archive"/>
+                <param name="groupLabels" value="&quot;new group one&quot; new_group_two"/>
+                <param name="sampleLabels" value="&quot;new sample one&quot; new_sample_two"/>
+            </conditional>
+            <output name="outFileName" ftype="deeptools_compute_matrix_archive" decompress="true">
+                <assert_contents>
+                    <has_n_lines n="7"/>
+                    <has_text_matching expression="&quot;group_labels&quot;:\s*\[&quot;new group one&quot;,\s*&quot;new_group_two&quot;\]"/>
+                    <has_text_matching expression="&quot;sample_labels&quot;:\s*\[&quot;new sample one&quot;,\s*&quot;new_sample_two&quot;\]"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="submodule">
+                <param name="command" value="subset"/>
+                <param name="matrixFile" value="computeMatrixOperations_multivalue.mat.gz" ftype="deeptools_compute_matrix_archive"/>
+                <param name="groups" value="group_two &quot;group one&quot;"/>
+                <param name="samples" value="sample_two &quot;sample one&quot;"/>
+            </conditional>
+            <output name="outFileName" ftype="deeptools_compute_matrix_archive" decompress="true">
+                <assert_contents>
+                    <has_n_lines n="7"/>
+                    <has_text_matching expression="&quot;group_labels&quot;:\s*\[&quot;group_two&quot;,\s*&quot;group one&quot;\]"/>
+                    <has_text_matching expression="&quot;sample_labels&quot;:\s*\[&quot;sample_two&quot;,\s*&quot;sample one&quot;\]"/>
+                    <has_line_matching expression="ch1\t75\t125\tC11023\t.*"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="submodule|command" value="info"/>
+            <param name="submodule|matrixFile" value="computeMatrix_result1.gz" ftype="deeptools_compute_matrix_archive"/>
+            <output name="outFileTxt" file="computeMatrixOperations.txt" ftype="txt"/>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="submodule|command" value="rbind"/>
+            <param name="submodule|matrixFiles_0|matrixFile" value="computeMatrix_result1.gz" ftype="deeptools_compute_matrix_archive"/>
+            <param name="submodule|matrixFiles_1|matrixFile" value="computeMatrix_result1.gz" ftype="deeptools_compute_matrix_archive"/>
+            <output name="outFileName" file="computeMatrixOperations_result2.mat.gz" ftype="deeptools_compute_matrix_archive" compare="sim_size" delta="100"/>
+        </test>
+        <test expect_num_outputs="1">
+            <param name="submodule|command" value="dataRange"/>
+            <param name="submodule|matrixFile" value="computeMatrix_result1.gz" ftype="deeptools_compute_matrix_archive"/>
+            <output name="outFileTxt">
+                <assert_contents>
+                    <has_line_matching expression="Samples\tMin\tMax\tMedian\t10th\t90th"/>
+                    <has_line_matching expression="bamCoverage_result4_bw_0\t1122690.0\t5292690.0\t1884522.5\t1419407.0\t4410575.0"/>
+                </assert_contents>
+            </output>
+        </test>
+        <!-- Zero is an inclusive bound for filterValues, not an omitted value. -->
+        <test expect_num_outputs="1">
+            <conditional name="submodule">
+                <param name="command" value="filterValues"/>
+                <param name="matrixFile" value="computeMatrixOperations_filterValues.mat.gz" ftype="deeptools_compute_matrix_archive"/>
+                <param name="min" value="0"/>
+            </conditional>
+            <output name="outFileName" ftype="deeptools_compute_matrix_archive" decompress="true">
+                <assert_contents>
+                    <has_n_lines n="4"/>
+                    <has_line_matching expression="chr1\t200\t220\tzero\t.*"/>
+                    <has_line_matching expression="chr1\t300\t320\tpositive\t.*"/>
+                    <has_line_matching expression="chr1\t400\t420\thigher\t.*"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="submodule">
+                <param name="command" value="filterValues"/>
+                <param name="matrixFile" value="computeMatrixOperations_filterValues.mat.gz" ftype="deeptools_compute_matrix_archive"/>
+                <param name="max" value="0"/>
+            </conditional>
+            <output name="outFileName" ftype="deeptools_compute_matrix_archive" decompress="true">
+                <assert_contents>
+                    <has_n_lines n="3"/>
+                    <has_line_matching expression="chr1\t100\t120\tnegative\t.*"/>
+                    <has_line_matching expression="chr1\t200\t220\tzero\t.*"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="submodule">
+                <param name="command" value="filterValues"/>
+                <param name="matrixFile" value="computeMatrixOperations_filterValues.mat.gz" ftype="deeptools_compute_matrix_archive"/>
+                <param name="min" value="0"/>
+                <param name="max" value="0"/>
+            </conditional>
+            <output name="outFileName" ftype="deeptools_compute_matrix_archive" decompress="true">
+                <assert_contents>
+                    <has_n_lines n="2"/>
+                    <has_line_matching expression="chr1\t200\t220\tzero\t.*"/>
+                </assert_contents>
+            </output>
+        </test>
+        <test expect_num_outputs="1">
+            <conditional name="submodule">
+                <param name="command" value="filterValues"/>
+                <param name="matrixFile" value="computeMatrixOperations_filterValues.mat.gz" ftype="deeptools_compute_matrix_archive"/>
+            </conditional>
+            <output name="outFileName" ftype="deeptools_compute_matrix_archive" decompress="true">
+                <assert_contents>
+                    <has_n_lines n="5"/>
+                    <has_line_matching expression="chr1\t100\t120\tnegative\t.*"/>
+                    <has_line_matching expression="chr1\t200\t220\tzero\t.*"/>
+                    <has_line_matching expression="chr1\t300\t320\tpositive\t.*"/>
+                    <has_line_matching expression="chr1\t400\t420\thigher\t.*"/>
+                </assert_contents>
+            </output>
+        </test>
+    </tests>
+    <help>
+<![CDATA[
+
+What it does
+------------
+
+``computeMatrixOperations`` can perform a variety of operations on one or more files produced by ``computeMatrix`` (N.B., the output is always written to a new file):
+
++----------------+--------------------------------------------------------------------------------------------------------------------------+
++ **Subcommand** | **What it does**                                                                                                         |
++----------------+--------------------------------------------------------------------------------------------------------------------------+
++ info           | Prints out the sample and region group names in the order in which they appear.                                          |
++----------------+--------------------------------------------------------------------------------------------------------------------------+
++ subset         | Subsets a file by the desired samples/region group names. This can also change the order of these samples/region groups. |
++----------------+--------------------------------------------------------------------------------------------------------------------------+
++ filterStrand   | Filters the file to only include regions annotated as being on a particular strand.                                      |
++----------------+--------------------------------------------------------------------------------------------------------------------------+
++ rbind          | Concatenates multiple matrices together, top to bottom.                                                                  |
++----------------+--------------------------------------------------------------------------------------------------------------------------+
++ cbind          | Merges multiple matrices, left to right.                                                                                 |
++----------------+--------------------------------------------------------------------------------------------------------------------------+
++ sort           | Sorts the given file so regions are in the order of occurence in the input BED/GTF file(s).                              |
++----------------+--------------------------------------------------------------------------------------------------------------------------+
++ dataRange      | Returns the min, max, median, 10th and 90th percentile of the matrix values per sample.                                  |
++----------------+--------------------------------------------------------------------------------------------------------------------------+
+
+These operations are useful when you want to run computeMatrix on multiple files (thereby keeping all of the values together) and later exclude regions/samples or add new ones. Another common use would be if you require the output of computeMatrix to be sorted to match the order of regions in the input file.
+
+-----
+
+@REFERENCES@
+]]>
+    </help>
+    <expand macro="citations"/>
+</tool>

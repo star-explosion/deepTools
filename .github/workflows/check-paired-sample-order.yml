@@ -24,6 +24,8 @@ jobs:
       - name: Build with the upstream Pixi environment
         run: |
           git log -2 --format=%H
+          git diff --check HEAD^ HEAD
+          test -s pydeeptools/deeptools/test/test_data/test2.bam
           test "$(git rev-parse HEAD)" = "381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd"
           python scripts/check_version_sync.py
           python scripts/check_galaxy_wrapper_args.py
