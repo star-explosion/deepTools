@@ -1,4 +1,4 @@
-name: Compare plotFingerprint outputs with absent, appended and swapped reference samples
+name: Check plotFingerprint reference handling
 on:
   push:
     branches: ['verify/fingerprint-reference-381c71f']
@@ -65,7 +65,7 @@ jobs:
               for ext in ('','.bai'):
                   shutil.copyfile(data/(name+ext),name+ext)
               with pysam.AlignmentFile(name) as bam:
-                  assert bam.has_index() and bam.mapped>0
+                  assert bam.has_index() and bam.mapped>0, name
                   print('INPUT',name,bam.mapped)
           modes={'no_ref':['-b',*paths],
                  'in_list':['-b',*paths,'--JSDsample',paths[0]],
