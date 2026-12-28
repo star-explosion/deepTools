@@ -1,0 +1,143 @@
+name: Check MACS3 QC without a reference and with an appended control against integer rank intervals
+on:
+  push:
+    branches: ['verify/ctcf-qc-modes-381c71f']
+permissions:
+  contents: read
+jobs:
+  scaling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [py312]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          environments: ${{ matrix.env }}
+      - name: Build with the upstream Pixi environment
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = "381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd"
+          python scripts/check_version_sync.py
+          python scripts/check_galaxy_wrapper_args.py
+          test "$(git rev-parse HEAD^)" = "a5a977478514a9c9f55f380b0565cbccb63f6534"
+          pixi run -e ${{ matrix.env }} build
+          pixi run -e ${{ matrix.env }} ruff
+
+      - name: Fetch the two public MACS3 test fixtures at a pinned revision
+        run: |
+          mkdir source
+          for label in CTRL ChIP; do
+            filename="CTCF_PE_${label}_chr22_50k.bam"
+            curl -fLsS --retry 3 "https://raw.githubusercontent.com/macs3-project/MACS/dcb8b8ad0420c84a2cd6ec34cb26dfacfd42149f/test/$filename" -o "source/$label.bam"
+          done
+          test "$(wc -c < source/CTRL.bam)" -eq 11769997
+          test "$(wc -c < source/ChIP.bam)" -eq 9490466
+      - name: Compare both interfaces and independently check the reported distance
+        run: |
+          pixi run -e py312 python -u - <<'PY'
+          import csv
+          import os
+          import platform
+          import shutil
+          import statistics
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          import deeptools.plotFingerprint as fp
+          import numpy as np
+          import pysam
+          import scipy
+
+          print("ENV", platform.python_version(),np.__version__,scipy.__version__,pysam.__version__,fp.__file__)
+          src = Path('pydeeptools/deeptools/plotFingerprint.py')
+          assert Path(fp.__file__).resolve() == src.resolve()
+          assert fp.MAXLEN == 10_000_000
+          cli = shutil.which('plotFingerprint')
+          assert cli
+          print('ENV entry point',cli,Path(cli).read_text()[:260])
+          versions={'base':subprocess.check_output(['git','show','HEAD^:'+str(src)]),'candidate':src.read_bytes()}
+          assert versions['candidate']==subprocess.check_output(['git','show','HEAD:'+str(src)]) and versions['candidate']!=versions['base']
+          data=Path('source')
+          samples=['CTRL','ChIP']
+          regions=[]
+          files=[]
+          for name in samples:
+              bam=name+'.bam'
+              pysam.sort('-o',bam,str(data/bam))
+              pysam.index(bam)
+              with pysam.AlignmentFile(bam) as f:
+                  print("INPUT",name,f.mapped,f.unmapped,len(f.references),sum(f.lengths))
+                  assert f.mapped>0
+                  major=max(f.get_index_statistics(),key=lambda rec:rec.mapped)
+                  regions.append(major.contig)
+                  print('INPUT mapped to',major.contig,major.mapped)
+                  assert major.contig in ('chr22','22') and major.mapped>0
+              files.append(bam)
+          assert regions[0]==regions[1]
+          n=len(files)
+          labels=samples
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          limit=10_000_000
+          from scipy.spatial.distance import jensenshannon
+          def rank_pmf(v):
+              weights=sorted(int(min(float(x),limit-1)) for x in v if x>0)
+              n=len(weights)
+              assert n>0 and sum(weights)>0 and 100000*sum(weights) < 2**63
+              cumulative=np.cumsum([0]+weights,dtype=np.int64)
+              index,offset=np.divmod(np.arange(100001,dtype=np.int64)*n,100000)
+              signal=cumulative[index]*100000+offset*np.array(weights+[0],dtype=np.int64)[index]
+              increments=np.diff(signal)
+              assert np.all(increments>=0) and sum(map(int,increments))==100000*sum(weights)
+              return increments.astype(float)/int(signal[-1])
+          os.environ.update(PYTHONDONTWRITEBYTECODE='1',MPLBACKEND='Agg',PYTHONPYCACHEPREFIX=str(Path.cwd()/'clean-cache'))
+          ctrl,chip=files
+          common=['--region',regions[0],'--numberOfSamples','50000','--binSize','500','-p','1']
+          previous={}
+          for mode,inputs in [('none',['-b',chip,ctrl]),('append',['-b',chip,'--JSDsample',ctrl])]:
+              expected=None
+              for k in versions:
+                  src.write_bytes(versions[k])
+                  loaded=subprocess.check_output([sys.executable,'-c','from pathlib import Path; import deeptools.plotFingerprint as f,sys; assert f.MAXLEN==10_000_000;sys.stdout.buffer.write(Path(f.__file__).read_bytes())'])
+                  assert loaded==versions[k]
+                  out=Path(mode+'-'+k)
+                  out.mkdir()
+                  raw,quality,png=(out/x for x in ('raw.tsv','quality.tsv','fingerprint.png'))
+                  cmd=[cli,*inputs,*common,'--outRawCounts',str(raw),'--outQualityMetrics',str(quality),'--plotFile',str(png)]
+                  print('ARGS',k,cmd)
+                  subprocess.run(cmd,check=True)
+                  payload=[p.read_bytes()for p in (raw,quality,png)]
+                  assert all(payload) and payload[2].startswith(b'\x89PNG')
+                  if expected is None:expected=payload
+                  for name,x,z in zip(('counts','quality','plot'),payload,expected,strict=True):
+                      assert x==z,(mode,k,name)
+                  with quality.open()as f:rows=list(csv.DictReader(f,delimiter='\t'))
+                  assert [r['Sample']for r in rows]==[chip,ctrl],rows
+                  assert all(('JS Distance'in r)==(mode=='append')for r in rows)
+                  counts=np.loadtxt(raw,skiprows=2,dtype=np.int64,ndmin=2)
+                  assert counts.shape[0]>1 and counts.shape[1]==2 and np.all(counts.sum(axis=0)>0)
+                  shared=[{key:r[key]for key in r if key in ('Sample','AUC','Synthetic AUC','X-intercept','Synthetic X-intercept','Elbow Point','Synthetic Elbow Point','Synthetic JS Distance')}for r in rows]
+                  assert all(len(r)==8 and np.isfinite(float(r['Synthetic JS Distance']))for r in shared)
+                  print('QC',mode,k,counts.shape,counts.sum(axis=0),[r['Synthetic JS Distance']for r in rows])
+                  if mode=='none':
+                      previous[k]=(payload[0],payload[2],shared)
+                  else:
+                      assert previous[k]==(payload[0],payload[2],shared)
+                      assert np.isnan(float(rows[1]['JS Distance']))
+                      js=float(rows[0]['JS Distance'])
+                      oracle=jensenshannon(rank_pmf(counts[:,0]),rank_pmf(counts[:,1]),base=2)
+                      print('DISTANCE',k,js,oracle,'delta',abs(js-oracle))
+                      np.testing.assert_allclose(js,oracle,atol=1e-12,rtol=0)
+              print('MATCH',mode,'raw counts, metrics and PNG byte-identical',list(map(len,expected)))
+          src.write_bytes(versions['candidate'])
+          PY
+          git diff --exit-code HEAD -- pydeeptools/deeptools/plotFingerprint.py

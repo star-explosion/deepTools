@@ -1,3 +1,0 @@
-sample	scalingFactor
-testA.bam	1.3161
-testB.bam	0.7598
