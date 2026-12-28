@@ -1,3 +1,0 @@
-sample	scalingFactor
-test1.bam	1.0000
-test1.bam	1.0000
