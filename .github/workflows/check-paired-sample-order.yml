@@ -1,0 +1,97 @@
+name: Check plotFingerprint output for reference positions and automatic sample labels
+on:
+  push:
+    branches: ['verify/paired-sample-order-381c71f']
+permissions:
+  contents: read
+jobs:
+  scaling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [py312]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          environments: ${{ matrix.env }}
+      - name: Build with the upstream Pixi environment
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = "381c71f7a8f2b780ed23a185226c6c5fbc1cf5bd"
+          python scripts/check_version_sync.py
+          python scripts/check_galaxy_wrapper_args.py
+          test "$(git rev-parse HEAD^)" = "a5a977478514a9c9f55f380b0565cbccb63f6534"
+          pixi run -e ${{ matrix.env }} build
+          pixi run -e ${{ matrix.env }} ruff
+
+      - name: Compare both implementations and a separate reference on bundled BAM files
+        run: |
+          git show HEAD^:pydeeptools/deeptools/plotFingerprint.py > upstream_fp.py
+          pixi run -e py312 python -u - <<'PY'
+          import csv, os, subprocess, sys, platform
+          from pathlib import Path
+          import numpy as np
+          from scipy.spatial.distance import jensenshannon
+          import deeptools.plotFingerprint as fp
+          import upstream_fp
+          os.environ['MPLBACKEND']='Agg'
+          src=Path('pydeeptools/deeptools/plotFingerprint.py')
+          assert Path(fp.__file__).samefile(src)
+          for mod,rev in ((fp,'HEAD'),(upstream_fp,'HEAD^')):
+              assert Path(mod.__file__).read_bytes()==subprocess.check_output(['git','show',rev+':'+str(src)])
+              assert mod.MAXLEN==10_000_000
+          print('ENV',platform.python_version(),np.__version__)
+          root=Path('pydeeptools/deeptools/test/test_data')
+          ref,sample=[str(root/('test'+i+'.bam')) for i in ('1','2')]
+          def pmf(v):
+              data=np.sort(v[v>0].astype(np.int64))
+              assert len(data) and 0<data.max()<fp.MAXLEN
+              assert 100000*int(data.sum())<2**63
+              i,rem=np.divmod(np.arange(100001,dtype=np.int64)*len(data),100000)
+              values=100000*np.cumsum(np.r_[0,data])[i]+rem*np.r_[data,0][i]
+              return np.diff(values)/float(values[-1])
+          results={}
+          for name,order,extra in [('none',[sample,ref],[]),('append',[sample],['--JSDsample',ref]),('last',[sample,ref],['--JSDsample',ref]),('first',[ref,sample],['--JSDsample',ref])]:
+              labels=order+([ref]if name=='append' else [])
+              for which,mod in [('old','upstream_fp'),('new','deeptools.plotFingerprint')]:
+                  raw=Path(name+which+'.counts')
+                  qc=Path(name+which+'.qc')
+                  args=['-b',*order,*extra,'-p','1','--outRawCounts',str(raw),'--outQualityMetrics',str(qc)]
+                  subprocess.run([sys.executable,'-c','import '+mod+' as m; m.main()',*args],check=True)
+                  arr=np.loadtxt(raw,skiprows=2,ndmin=2,dtype=np.int64)
+                  with qc.open()as f:rows=list(csv.DictReader(f,delimiter='\t'))
+                  assert arr.shape[1]==2 and [r['Sample']for r in rows]==labels,rows
+                  assert all(('JS Distance'in r)==bool(extra)for r in rows)
+                  assert all(np.isfinite(float(r['Synthetic JS Distance'])) for r in rows)
+                  cols={label:arr[:,i]for i,label in enumerate(labels)}
+                  byname={r['Sample']:r for r in rows}
+                  if extra:
+                      oracle=jensenshannon(pmf(cols[sample]),pmf(cols[ref]),base=2)
+                      got=float(byname[sample]['JS Distance'])
+                      assert np.isnan(float(byname[ref]['JS Distance']))
+                      print('DISTANCE',name,which,got,oracle)
+                      np.testing.assert_allclose(got,oracle,rtol=0,atol=1e-12)
+                      np.testing.assert_allclose(got,0.078613413909822,rtol=0,atol=1e-4)
+                  pair=(raw.read_bytes(),qc.read_bytes())
+                  if which=='old':first=pair
+                  else:assert pair==first
+              results[name]=pair,cols,byname
+              print('MATCH',name,arr.shape,'identical counts and QC across versions')
+          assert results['append'][0]==results['last'][0]
+          for label in (sample,ref):
+              plain=results['none'][2][label]
+              assert len(plain)==8
+              for name in ('append','first','last'):
+                  np.testing.assert_array_equal(results[name][1][label],results['none'][1][label])
+                  assert all(results[name][2][label][key]==val for key,val in plain.items())
+              assert results['first'][2][label]==results['last'][2][label]
+          print('MATCH reference appended vs last, reversed order by sample and all eight shared fields without reference')
+          PY
+          git diff --exit-code HEAD -- pydeeptools
